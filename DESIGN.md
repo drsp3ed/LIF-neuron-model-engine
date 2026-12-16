@@ -78,6 +78,98 @@ and after every speed change check that nothing changed**.
 
 ---
 
+## 2b. The files in `src/`, piece by piece
+
+### `src/brain.hpp`: the interface
+
+Declares everything; the code lives in `brain.cpp`.
+
+- **`Real`**: `float`, or `double` when compiled with `FLYBRAIN_DOUBLE`. This
+  one line is what turns the same source into the fast module (`flybrain`) or
+  the exact one (`flybrain64`).
+- **`struct Params`**: all model constants with Shiu's defaults (mV, ms), plus
+  `dt` and `snap_eps`.
+- **`class Brain`**, public part (what other code may call):
+
+| Function | What it does |
+|---|---|
+| two constructors | load a network file, or build one from arrays (tests) |
+| `n()`, `m()`, `step()`, `ids()`, `params()` | sizes, current step, FlyWire IDs, parameters |
+| `set_input_rates`, `clear_inputs` | Poisson input per neuron |
+| `silence`, `set_refractory` | experiment controls |
+| `run_steps` | the simulation itself |
+| `set_v`, `get_v`, `get_g` | read or set the state (tests) |
+| `set_record`, `spike_index`, `spike_step`, `clear_spikes`, `counts` | spike output |
+| `reset_state`, `reseed` | start a new trial |
+| `profile`, `clear_profile`, `active_count` | measuring speed |
+
+- **Private part**: all the data from section 3, plus `join()`, a two-line
+  helper that puts a resting neuron into the next active slot, and `rel()`,
+  which converts an absolute refractory end into the int32 relative form.
+- **`to_steps()`**: ms to steps with Brian2's rounding.
+
+### `src/brain.cpp`: the engine
+
+In file order:
+
+1. **Includes and helpers.** `NEVER` (a "long ago" time, meaning never spiked)
+   and `fb_ctz()` (index of the lowest set bit, used by the AVX2 scan).
+2. **`update_kernel<SNAP>()`**: the hot loop of step 1 (section 4). An AVX2
+   part handles 8 neurons at a time on x86; a plain loop handles the rest, and
+   everything on ARM. It is a template, so the "snap or not" choice is made
+   once at compile time instead of in every iteration. `FB_RESTRICT` tells the
+   compiler the arrays don't overlap.
+3. **`to_steps()`, `read_into()`**: rounding helper, and reading one array
+   from the network file.
+4. **Constructor from file**: checks the header (`FLYB`, version 1, sizes),
+   reads `ids`, `indptr`, `indices` and `weights`, multiplies the weights by
+   `w_syn`, then calls `init()`.
+5. **Constructor from arrays**: the same for in-memory networks. It checks
+   that the arrays fit together.
+6. **`init()`**: validates the network (no target out of range), computes the
+   constants `A`, `B`, `G` and the 68.75 mV Poisson weight, sets the delay to
+   18 steps (19 buffer slots), and allocates every state array once, at full
+   size, so nothing is allocated while running.
+7. **`set_input_rates()`, `clear_inputs()`**: add or update Poisson inputs.
+   Like Shiu's `poi()`, a stimulated neuron gets refractory 0.
+   `clear_inputs()` gives it back 2.2 ms.
+8. **`silence()`, `set_refractory()`, `set_v()`**: small setters with range
+   checks. `set_v` adds the neuron to the active set.
+9. **`get_v()`, `get_g()`**: start from "everyone at rest" and fill in the
+   active slots.
+10. **`reset_state()`**: empties the active set, the delay buffer, the counts
+    and the spike lists. Only the touched entries are cleared, so it is fast.
+11. **`run_steps()`**: the time loop. Before the loop it switches on
+    flush-to-zero (restored automatically at the end) and loads the constants
+    into local variables. Each step then runs the five phases of section 4:
+    update kernel (optionally split across OpenMP threads), threshold and rest
+    scan (AVX2 or plain) with swap-removal, delayed delivery and queueing,
+    Poisson coin flips, and reset with spike recording. `lap()` adds each
+    phase's time to `prof_`.
+
+### `src/bindings.cpp`: the Python module
+
+- **`PyBrain`**: wraps one `Brain` plus a dictionary from FlyWire ID to index
+  (`id2i`, built once when loading).
+  - `resolve()` turns a Python list of neurons into indices: a number below N
+    is an index, anything else is looked up as a FlyWire ID (unknown IDs raise
+    `KeyError`).
+  - `ms_to_steps()` converts `run(ms)` into steps and rejects fractions of a
+    step.
+- **`make_params()`**: turns Python keyword arguments (`w_syn=0.3`, ...) into
+  `Params`, and rejects unknown names so typos don't pass silently.
+- **`to_array()`**: copies a C++ vector into a new numpy array.
+- **`PYBIND11_MODULE`**: defines the Python class `Brain` and each method, with
+  its argument names and defaults. Notes:
+  - The class is `module_local` (section 5.2).
+  - `run()`, `run_steps()` and loading release the GIL (`gil_scoped_release`).
+  - `spike_counts()` clears the counts it returns by default, so the robot
+    reads "spikes since the last tick".
+  - The module name comes from `FLYBRAIN_MODULE`, set by CMake, so one source
+    file builds both `flybrain` and `flybrain64`.
+
+---
+
 ## 3. Data layout and the important variables
 
 ### The network file and the CSR format
