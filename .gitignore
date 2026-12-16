@@ -4,3 +4,5 @@ __pycache__/
 *.pyd
 *.pyc
 results/
+build_noavx2/
+python_noavx2/

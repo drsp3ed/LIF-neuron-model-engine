@@ -1,14 +1,15 @@
-"""Statistical comparison with Poisson input (random, so rates are compared, not spikes).
+﻿"""Statistical comparison with Poisson input (random, so rates are compared, not spikes).
 
 Run: python tests/test_poisson.py   (from flydog_engine, brian2 env)
 """
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
+sys.path.insert(0, os.environ.get("FLYBRAIN_DIR", str(ROOT / "python")))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import flybrain  # noqa: E402

@@ -1,14 +1,15 @@
-"""Spike-exact comparison of the engine with Brian2 (no Poisson input).
+﻿"""Spike-exact comparison of the engine with Brian2 (no Poisson input).
 
 Run: python tests/test_exact.py   (from flydog_engine, brian2 env)
 """
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
+sys.path.insert(0, os.environ.get("FLYBRAIN_DIR", str(ROOT / "python")))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import flybrain  # noqa: E402

@@ -1,7 +1,8 @@
-"""Full-brain sugar experiment (Shiu example.ipynb): 21 sugar GRNs at 150 Hz.
+﻿"""Full-brain sugar experiment (Shiu example.ipynb): 21 sugar GRNs at 150 Hz.
 
 Run: python tests/sugar_test.py [trials] [threads]
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -9,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
+sys.path.insert(0, os.environ.get("FLYBRAIN_DIR", str(ROOT / "python")))
 import flybrain  # noqa: E402
 
 NEU_SUGAR = [

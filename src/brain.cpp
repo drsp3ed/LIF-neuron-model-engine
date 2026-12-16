@@ -12,11 +12,14 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#if defined(__SSE__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 #if defined(_MSC_VER)
 #include <intrin.h>
+static inline int fb_ctz(unsigned x) { unsigned long b; _BitScanForward(&b, x); return static_cast<int>(b); }
+#else
+static inline int fb_ctz(unsigned x) { return __builtin_ctz(x); }
 #endif
 
 namespace flybrain {
@@ -241,7 +244,7 @@ void Brain::run_steps(int64_t steps) {
 #ifdef _OPENMP
     omp_set_num_threads(threads_);
 #endif
-#if defined(__SSE__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64)
     // flush denormals to zero in this thread while running (only when snapping;
     // exact mode keeps IEEE behaviour to match Brian2/numpy)
     const unsigned int old_csr = _mm_getcsr();
@@ -310,8 +313,8 @@ void Brain::run_steps(int64_t steps) {
                     _mm256_cmpgt_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(aru + k0)), vt));
                 int ms = _mm256_movemask_ps(_mm256_andnot_ps(refr, _mm256_cmp_ps(vv, vvth, _CMP_GT_OQ)));
                 int mr = _mm256_movemask_ps(_mm256_and_ps(_mm256_cmp_ps(vv, vv0, _CMP_EQ_OQ), _mm256_cmp_ps(gg, zero, _CMP_EQ_OQ)));
-                while (ms) { unsigned long b; _BitScanForward(&b, static_cast<unsigned long>(ms)); spikes_now_.push_back(aidx[k0 + static_cast<int32_t>(b)]); ms &= ms - 1; }
-                while (mr) { unsigned long b; _BitScanForward(&b, static_cast<unsigned long>(mr)); removed_.push_back(k0 + static_cast<int32_t>(b)); mr &= mr - 1; }
+                while (ms) { spikes_now_.push_back(aidx[k0 + fb_ctz(static_cast<unsigned>(ms))]); ms &= ms - 1; }
+                while (mr) { removed_.push_back(k0 + fb_ctz(static_cast<unsigned>(mr))); mr &= mr - 1; }
             }
         }
 #endif
