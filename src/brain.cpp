@@ -5,11 +5,15 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
 #endif
 
 namespace flybrain {
@@ -90,7 +94,7 @@ void Brain::init(int threads) {
 
     v_.assign(n_, v0_);
     g_.assign(n_, Real(0));
-    last_spike_.assign(n_, NEVER);
+    ref_until_.assign(n_, NEVER);
     rfc_steps_.assign(n_, static_cast<int32_t>(to_steps(p_.t_rfc, dt)));
     silenced_.assign(n_, 0);
     poi_slot_.assign(n_, -1);
@@ -146,7 +150,7 @@ void Brain::set_v(const std::vector<int32_t>& idx, const std::vector<double>& v)
         int32_t i = idx[k];
         if (i < 0 || i >= n_) throw std::out_of_range("neuron index out of range");
         v_[i] = static_cast<Real>(v[k]);
-        if (!active_flag_[i]) { active_flag_[i] = 1; active_.push_back(i); }
+        activate(i);
     }
 }
 
@@ -156,7 +160,7 @@ std::vector<double> Brain::get_g() const { return std::vector<double>(g_.begin()
 void Brain::reset_state() {
     std::fill(v_.begin(), v_.end(), v0_);
     std::fill(g_.begin(), g_.end(), Real(0));
-    std::fill(last_spike_.begin(), last_spike_.end(), NEVER);
+    std::fill(ref_until_.begin(), ref_until_.end(), NEVER);
     for (int s = 0; s < n_slots_; ++s) {
         for (int32_t j : touched_[s]) { buf_[s][j] = 0; mark_[s][j] = 0; }
         touched_[s].clear();
@@ -172,51 +176,85 @@ void Brain::run_steps(int64_t steps) {
 #ifdef _OPENMP
     omp_set_num_threads(threads_);
 #endif
+#if defined(__SSE__) || defined(_M_X64)
+    // flush denormals to zero in this thread while running (only when snapping;
+    // exact mode keeps IEEE behaviour to match Brian2/numpy)
+    const unsigned int old_csr = _mm_getcsr();
+    if (p_.snap_eps > 0) _mm_setcsr(old_csr | 0x8040);
+    struct Restore { unsigned int c; ~Restore() { _mm_setcsr(c); } } restore{old_csr};
+#endif
     const Real A = A_, B = B_, G = G_, v0 = v0_, vth = vth_, vrst = vrst_;
     const Real eps = static_cast<Real>(p_.snap_eps);
     const bool snap = p_.snap_eps > 0;
     std::uniform_real_distribution<double> unif(0.0, 1.0);
 
+    using clk = std::chrono::steady_clock;
+    auto lap = [](clk::time_point& a, double& acc) { auto b = clk::now(); acc += std::chrono::duration<double>(b - a).count(); a = b; };
     for (int64_t s = 0; s < steps; ++s) {
         const int64_t t = step_;
+        auto tp = clk::now();
 
-        // (1) exact linear update of non-refractory active neurons
+        // keep the active list sorted now and then, for memory locality
+        if ((t & 63) == 0) std::sort(active_.begin(), active_.end());
+
         const int na = static_cast<int>(active_.size());
         int32_t* act = active_.data();
         Real* v = v_.data();
         Real* g = g_.data();
-        const int64_t* ls = last_spike_.data();
-        const int32_t* rs = rfc_steps_.data();
-#pragma omp parallel for schedule(static) if (na > 4096)
-        for (int k = 0; k < na; ++k) {
-            const int32_t i = act[k];
-            if (t - ls[i] >= rs[i]) {
-                const Real vi = v[i], gi = g[i];
-                v[i] = v0 + (vi - v0) * A + gi * B;
-                g[i] = gi * G;
-            }
-        }
-
-        // (2) threshold on non-refractory neurons; drop neurons back at rest
+        const int64_t* ru = ref_until_.data();
+        uint8_t* aflag = active_flag_.data();
         spikes_now_.clear();
         int keep = 0;
-        for (int k = 0; k < na; ++k) {
-            const int32_t i = act[k];
-            const bool refractory = t - ls[i] < rs[i];
-            if (!refractory && v[i] > vth) spikes_now_.push_back(i);
-            if (snap && !refractory && std::abs(v[i] - v0) < eps && std::abs(g[i]) < eps) {
-                v[i] = v0;
-                g[i] = 0;
+        prof_[5] += static_cast<double>(na);
+
+        // (1)+(2) exact linear update of non-refractory neurons (refractory
+        // ones stay frozen), threshold test, snapping to rest, and dropping
+        // resting neurons from the list. Per-neuron, so fused into one pass.
+        auto finish = [&](int32_t i, bool refractory) {
+            if (!refractory) {
+                if (v[i] > vth) spikes_now_.push_back(i);
+                if (snap) {
+                    // g below eps adds < eps*B to v: negligible, and avoids
+                    // slow denormal arithmetic as g decays towards 0
+                    if (std::abs(g[i]) < eps) g[i] = 0;
+                    if (g[i] == 0 && std::abs(v[i] - v0) < eps) v[i] = v0;
+                }
             }
-            if (v[i] == v0 && g[i] == 0) {
-                active_flag_[i] = 0;
-            } else {
-                act[keep++] = i;
+            if (v[i] == v0 && g[i] == 0) aflag[i] = 0;
+            else act[keep++] = i;
+        };
+        if (threads_ <= 1 || na < 4096) {
+            for (int k = 0; k < na; ++k) {
+                const int32_t i = act[k];
+                const bool refractory = t < ru[i];
+                if (!refractory) {
+                    const Real vi = v[i], gi = g[i];
+                    v[i] = v0 + (vi - v0) * A + gi * B;
+                    g[i] = gi * G;
+                }
+                finish(i, refractory);
+            }
+            lap(tp, prof_[0]);
+        } else {
+#pragma omp parallel for schedule(static)
+            for (int k = 0; k < na; ++k) {
+                const int32_t i = act[k];
+                if (t >= ru[i]) {
+                    const Real vi = v[i], gi = g[i];
+                    v[i] = v0 + (vi - v0) * A + gi * B;
+                    g[i] = gi * G;
+                }
+            }
+            lap(tp, prof_[0]);
+            for (int k = 0; k < na; ++k) {
+                const int32_t i = act[k];
+                finish(i, t < ru[i]);
             }
         }
         active_.resize(keep);
         std::sort(spikes_now_.begin(), spikes_now_.end());
 
+        lap(tp, prof_[1]);
         // (3) deliver the delayed input that is due now (refractory targets drop it)
         const int slot = static_cast<int>(t % n_slots_);
         {
@@ -226,9 +264,9 @@ void Brain::run_steps(int64_t steps) {
                 const Real x = b[j];
                 b[j] = 0;
                 mk[j] = 0;
-                if (t - last_spike_[j] >= rfc_steps_[j] && x != 0) {
+                if (t >= ref_until_[j] && x != 0) {
                     g_[j] += x;
-                    if (!active_flag_[j]) { active_flag_[j] = 1; active_.push_back(j); }
+                    activate(j);
                 }
             }
             touched_[slot].clear();
@@ -249,15 +287,16 @@ void Brain::run_steps(int64_t steps) {
             }
         }
 
+        lap(tp, prof_[2]);
         // (4) Poisson input: one Bernoulli(rate*dt) event per stimulated neuron
         for (size_t k = 0; k < poi_idx_.size(); ++k) {
             const double pr = poi_p_[k];
             if (pr <= 0) continue;
             if (unif(rng_) < pr) {
                 const int32_t i = poi_idx_[k];
-                if (t - last_spike_[i] >= rfc_steps_[i]) {
+                if (t >= ref_until_[i]) {
                     v_[i] += poi_w_;
-                    if (!active_flag_[i]) { active_flag_[i] = 1; active_.push_back(i); }
+                    activate(i);
                 }
             }
         }
@@ -266,11 +305,13 @@ void Brain::run_steps(int64_t steps) {
         for (int32_t i : spikes_now_) {
             v_[i] = vrst;
             g_[i] = 0;
-            last_spike_[i] = t;
+            ref_until_[i] = t + rfc_steps_[i];
             ++counts_[i];
             if (record_) { spk_idx_.push_back(i); spk_step_.push_back(t); }
         }
 
+        lap(tp, prof_[3]);
+        prof_[4] += static_cast<double>(spikes_now_.size());
         ++step_;
     }
 }

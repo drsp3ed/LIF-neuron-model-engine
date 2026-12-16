@@ -175,6 +175,15 @@ PYBIND11_MODULE(FLYBRAIN_MODULE, m) {
              },
              py::arg("neurons") = py::none(), py::arg("clear") = true,
              "spike counts since the last clearing call")
+        .def("profile", [](PyBrain& s, bool clear) {
+                 auto v = s.b->profile();
+                 if (clear) s.b->clear_profile();
+                 py::dict d;
+                 d["update_s"] = v[0]; d["threshold_s"] = v[1]; d["delivery_s"] = v[2];
+                 d["poisson_reset_s"] = v[3]; d["spikes"] = v[4]; d["neuron_updates"] = v[5];
+                 return d;
+             }, py::arg("clear") = true)
+        .def_property_readonly("active_count", [](const PyBrain& s) { return s.b->active_count(); })
         .def("reset_state", [](PyBrain& s) { s.b->reset_state(); })
         .def("reseed", [](PyBrain& s, uint64_t seed) { s.b->reseed(seed); });
 }

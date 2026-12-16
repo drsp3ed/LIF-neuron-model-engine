@@ -1,7 +1,8 @@
-// FlyDog brain engine: Shiu et al. leaky integrate-and-fire model of the
+﻿// FlyDog brain engine: Shiu et al. leaky integrate-and-fire model of the
 // Drosophila connectome, reproducing Brian2's behaviour step by step.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <random>
 #include <string>
@@ -26,9 +27,10 @@ struct Params {
     double w_syn = 0.275;  // mV per synapse
     double f_poi = 250.0;  // Poisson weight factor
     double dt = 0.1;       // ms
-    // A neuron within snap_eps mV of rest with |g| < snap_eps is set exactly
-    // to rest and leaves the active set. 0 = exact (never snap).
-    double snap_eps = 1e-6;
+    // |g| < snap_eps mV is set to 0, and a neuron with g = 0 within snap_eps
+    // of rest is set exactly to rest and leaves the active set. Must exceed
+    // float32 resolution at -52 mV (3.8e-6). 0 = exact (never snap).
+    double snap_eps = 1e-5;
 };
 
 class Brain {
@@ -74,6 +76,10 @@ public:
     // Back to t = 0, rest, no pending input. Network, inputs and silencing stay.
     void reset_state();
     void reseed(uint64_t seed) { rng_.seed(seed); }
+    // seconds in [update, threshold, delivery, poisson+reset], spikes, neuron-updates
+    std::vector<double> profile() const { return std::vector<double>(prof_, prof_ + 6); }
+    void clear_profile() { for (double& x : prof_) x = 0; }
+    int64_t active_count() const { return static_cast<int64_t>(active_.size()); }
 
 private:
     void init(int threads);
@@ -87,7 +93,7 @@ private:
 
     // state
     std::vector<Real> v_, g_;
-    std::vector<int64_t> last_spike_;     // step of last spike
+    std::vector<int64_t> ref_until_;      // refractory while step < ref_until_ (Brian2: t - lastspike < rfc)
     std::vector<int32_t> rfc_steps_;      // refractory length in steps
     std::vector<uint8_t> silenced_;
     int64_t step_ = 0;
@@ -116,9 +122,14 @@ private:
     std::vector<int64_t> spk_step_;
     std::vector<int64_t> counts_;
 
-    // active set: neurons with v != v_0 or g != 0 (others are fixed points)
+    // active set: neurons with v != v_0 or g != 0 (a neuron at rest with
+    // g = 0 is a fixed point of the update, so it can be skipped exactly)
     std::vector<uint8_t> active_flag_;
     std::vector<int32_t> active_;
+    void activate(int32_t i) {
+        if (!active_flag_[i]) { active_flag_[i] = 1; active_.push_back(i); }
+    }
+    double prof_[6] = {0, 0, 0, 0, 0, 0};
 };
 
 // Brian2's timestep(): number of steps in a duration, robust to rounding.
