@@ -76,6 +76,42 @@ and after every speed change check that nothing changed**.
 | `python/` | Where the compiled `flybrain*.pyd` modules land, so tests can import them. |
 | `data/` | `v630.bin` and saved rate arrays (not in git). |
 
+### The folders
+
+| Folder | What it is | In git? |
+|---|---|---|
+| `src/` | The C++ source code (section 2b). | yes |
+| `tools/` | Scripts you run once to prepare data (the converter). | yes |
+| `tests/` | The checks against Brian2 and the sugar experiment. | yes |
+| `data/` | Generated data. `v630.bin` is the whole brain in our format (114 MB, made by the converter). `sugar_rates_engine_<N>tr.npy` holds the firing rate of all 127,400 neurons from the last `sugar_test.py` run with N trials (a numpy array, open with `numpy.load`). | no (can be rebuilt) |
+| `python/` | The compiled engine: `flybrain.cp310-win_amd64.pyd` (fast, float32) and `flybrain64...pyd` (exact, float64). A `.pyd` is a Python module written in C++, the Windows equivalent of a `.so` on Linux. `cp310-win_amd64` means "for CPython 3.10 on 64-bit Windows", so they load in the `brian2` env. Python finds them when this folder is on `sys.path`. | no (made by `build.bat`) |
+| `python_noavx2/` | The same two modules built **without AVX2** (`build.bat noavx2`), see the next section. Used to test the version the Pi will run. | no |
+| `build/`, `build_noavx2/` | CMake and Ninja's work folders: object files, build rules and the cache. Only needed to rebuild faster; safe to delete (the next build recreates them). | no |
+| `.git/` | Git's history (hidden). Holds every commit, the tag `reference-dense` and the branch `packed-active`. | (is git) |
+
+### What "AVX2" and "noavx2" mean
+
+A CPU normally does one calculation per instruction. **SIMD** instructions do
+the same calculation on several numbers at once. **AVX2** is the SIMD
+instruction set of x86 CPUs made since about 2013, including this PC's
+i5-8400. One AVX2 instruction works on 8 float32 numbers, so the engine updates
+8 neurons in the time of one. That is the step that took the engine from 0.93 s
+to 0.15 s per simulated second (section 6).
+
+The catch: **AVX2 exists only on x86 (Intel/AMD) CPUs.** The Raspberry Pi 5 has
+an ARM CPU, which has its own SIMD (called NEON) and cannot run AVX2 code. So
+the engine has two versions of its two hottest loops:
+
+- **AVX2 version**: hand-written with AVX2 instructions. Used on x86 PCs.
+- **Portable version ("noavx2")**: plain C++ that any CPU can run. On the Pi,
+  the GCC compiler turns it into NEON instructions by itself. The PC's MSVC
+  compiler doesn't, so on the PC it runs one neuron at a time (0.46 s per
+  simulated second).
+
+Both versions do exactly the same arithmetic in the same order, so they give
+identical results (MN9 83.80 Hz in both). `build.bat noavx2` exists to test the
+portable code on the PC before it goes to the Pi.
+
 ---
 
 ## 2b. The files in `src/`, piece by piece
