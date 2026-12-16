@@ -88,7 +88,7 @@ PYBIND11_MODULE(FLYBRAIN_MODULE, m) {
     m.attr("precision") = "float32";
 #endif
 
-    py::class_<PyBrain>(m, "Brain")
+    py::class_<PyBrain>(m, "Brain", py::module_local())
         .def(py::init([](const std::string& path, double dt_ms, uint64_t seed, int threads, py::kwargs kw) {
                  auto pb = std::make_unique<PyBrain>();
                  Params p = make_params(dt_ms, kw);
