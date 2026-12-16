@@ -79,7 +79,7 @@ public:
     // seconds in [update, threshold, delivery, poisson+reset], spikes, neuron-updates
     std::vector<double> profile() const { return std::vector<double>(prof_, prof_ + 6); }
     void clear_profile() { for (double& x : prof_) x = 0; }
-    int64_t active_count() const { return static_cast<int64_t>(active_.size()); }
+    int64_t active_count() const { return na_; }
 
 private:
     void init(int threads);
@@ -91,8 +91,8 @@ private:
     std::vector<int32_t> indices_;
     std::vector<Real> w_;          // weights * w_syn (mV)
 
-    // state
-    std::vector<Real> v_, g_;
+    // state. Neurons not in the active set are exactly at rest (v = v_0,
+    // g = 0); the active ones keep their state packed in contiguous slots.
     std::vector<int64_t> ref_until_;      // refractory while step < ref_until_ (Brian2: t - lastspike < rfc)
     std::vector<int32_t> rfc_steps_;      // refractory length in steps
     std::vector<uint8_t> silenced_;
@@ -122,12 +122,23 @@ private:
     std::vector<int64_t> spk_step_;
     std::vector<int64_t> counts_;
 
-    // active set: neurons with v != v_0 or g != 0 (a neuron at rest with
-    // g = 0 is a fixed point of the update, so it can be skipped exactly)
-    std::vector<uint8_t> active_flag_;
-    std::vector<int32_t> active_;
-    void activate(int32_t i) {
-        if (!active_flag_[i]) { active_flag_[i] = 1; active_.push_back(i); }
+    // active set, packed: slot k holds neuron aidx_[k] with state av_, ag_,
+    // aru_ (copy of ref_until_). slot_[i] = slot of neuron i or -1.
+    std::vector<int32_t> slot_;
+    std::vector<int32_t> aidx_;
+    std::vector<Real> av_, ag_;
+    std::vector<int32_t> aru_;            // ref_until_ - base_, clamped to int32
+    int64_t base_ = 0;                    // aru_ time origin (rebased every 2^30 steps)
+    int32_t rel(int64_t x) const {
+        const int64_t r = x - base_;
+        return r < -(int64_t(1) << 30) ? -(1 << 30) : static_cast<int32_t>(r);
+    }
+    int32_t na_ = 0;
+    std::vector<int32_t> removed_;
+    int32_t join(int32_t i) {
+        const int32_t s = na_++;
+        aidx_[s] = i; av_[s] = v0_; ag_[s] = 0; aru_[s] = rel(ref_until_[i]); slot_[i] = s;
+        return s;
     }
     double prof_[6] = {0, 0, 0, 0, 0, 0};
 };

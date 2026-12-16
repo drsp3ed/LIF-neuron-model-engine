@@ -15,7 +15,7 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c "import pybind11; print(pybind
 find_package(pybind11 CONFIG REQUIRED)
 
 if(MSVC)
-  set(FLYBRAIN_OPT /O2 /fp:precise)
+  set(FLYBRAIN_OPT /O2 /fp:precise /fp:contract- /arch:AVX2)
 else()
   set(FLYBRAIN_OPT -O3)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")

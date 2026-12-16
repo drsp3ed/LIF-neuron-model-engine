@@ -13,12 +13,64 @@
 #include <omp.h>
 #endif
 #if defined(__SSE__) || defined(_M_X64)
-#include <xmmintrin.h>
+#include <immintrin.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
 #endif
 
 namespace flybrain {
 
 static constexpr int64_t NEVER = std::numeric_limits<int64_t>::min() / 4;
+
+// Update kernel: exact linear step for non-refractory slots, plain loops over
+// restrict pointers so the compiler can vectorise them.
+#if defined(_MSC_VER)
+#define FB_RESTRICT __restrict
+#else
+#define FB_RESTRICT __restrict__
+#endif
+template <bool SNAP>
+static void update_kernel(Real* FB_RESTRICT av, Real* FB_RESTRICT ag, const int32_t* FB_RESTRICT aru,
+                          int32_t lo, int32_t hi, int32_t t, Real v0, Real A, Real B, Real G, Real eps) {
+    int32_t k = lo;
+#if defined(__AVX2__) && !defined(FLYBRAIN_DOUBLE)
+    // AVX2, 8 neurons at a time; same operations in the same order as the
+    // scalar loop below (no FMA), so results are bit-identical.
+    const __m256 vv0 = _mm256_set1_ps(v0), vA = _mm256_set1_ps(A), vB = _mm256_set1_ps(B), vG = _mm256_set1_ps(G);
+    const __m256 veps = _mm256_set1_ps(eps), zero = _mm256_setzero_ps();
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256i vt = _mm256_set1_epi32(t);
+    for (; k + 8 <= hi; k += 8) {
+        const __m256 vi = _mm256_loadu_ps(av + k), gi = _mm256_loadu_ps(ag + k);
+        __m256 vn = _mm256_add_ps(_mm256_add_ps(vv0, _mm256_mul_ps(_mm256_sub_ps(vi, vv0), vA)), _mm256_mul_ps(gi, vB));
+        __m256 gn = _mm256_mul_ps(gi, vG);
+        if (SNAP) {
+            const __m256 gsmall = _mm256_cmp_ps(_mm256_and_ps(gn, absmask), veps, _CMP_LT_OQ);
+            gn = _mm256_blendv_ps(gn, zero, gsmall);
+            const __m256 vsmall = _mm256_and_ps(_mm256_cmp_ps(gn, zero, _CMP_EQ_OQ),
+                                                _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(vn, vv0), absmask), veps, _CMP_LT_OQ));
+            vn = _mm256_blendv_ps(vn, vv0, vsmall);
+        }
+        // refractory: aru > t
+        const __m256 refr = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(aru + k)), vt));
+        _mm256_storeu_ps(av + k, _mm256_blendv_ps(vn, vi, refr));
+        _mm256_storeu_ps(ag + k, _mm256_blendv_ps(gn, gi, refr));
+    }
+#endif
+    for (; k < hi; ++k) {
+        const Real vi = av[k], gi = ag[k];
+        Real vn = v0 + (vi - v0) * A + gi * B;
+        Real gn = gi * G;
+        if (SNAP) {
+            gn = std::abs(gn) < eps ? Real(0) : gn;
+            vn = (gn == Real(0) && std::abs(vn - v0) < eps) ? v0 : vn;
+        }
+        const bool nr = t >= aru[k];
+        av[k] = nr ? vn : vi;
+        ag[k] = nr ? gn : gi;
+    }
+}
 
 int64_t to_steps(double ms, double dt) {
     // Brian2: timestep(t, dt) = int64((t + 1e-3*dt) / dt)
@@ -92,15 +144,21 @@ void Brain::init(int threads) {
     touched_.assign(n_slots_, {});
     mark_.assign(n_slots_, std::vector<uint8_t>(n_, 0));
 
-    v_.assign(n_, v0_);
-    g_.assign(n_, Real(0));
     ref_until_.assign(n_, NEVER);
     rfc_steps_.assign(n_, static_cast<int32_t>(to_steps(p_.t_rfc, dt)));
     silenced_.assign(n_, 0);
     poi_slot_.assign(n_, -1);
     counts_.assign(n_, 0);
-    active_flag_.assign(n_, 0);
-    active_.clear();
+    slot_.assign(n_, -1);
+    aidx_.assign(n_, 0);
+    av_.assign(n_, v0_);
+    ag_.assign(n_, Real(0));
+    aru_.assign(n_, 0);
+    base_ = 0;
+    na_ = 0;
+    removed_.clear();
+    removed_.reserve(n_);
+    spikes_now_.reserve(n_);
     step_ = 0;
 }
 
@@ -149,24 +207,31 @@ void Brain::set_v(const std::vector<int32_t>& idx, const std::vector<double>& v)
     for (size_t k = 0; k < idx.size(); ++k) {
         int32_t i = idx[k];
         if (i < 0 || i >= n_) throw std::out_of_range("neuron index out of range");
-        v_[i] = static_cast<Real>(v[k]);
-        activate(i);
+        int32_t sl = slot_[i] < 0 ? join(i) : slot_[i];
+        av_[sl] = static_cast<Real>(v[k]);
     }
 }
 
-std::vector<double> Brain::get_v() const { return std::vector<double>(v_.begin(), v_.end()); }
-std::vector<double> Brain::get_g() const { return std::vector<double>(g_.begin(), g_.end()); }
+std::vector<double> Brain::get_v() const {
+    std::vector<double> out(n_, static_cast<double>(v0_));
+    for (int32_t k = 0; k < na_; ++k) out[aidx_[k]] = av_[k];
+    return out;
+}
+std::vector<double> Brain::get_g() const {
+    std::vector<double> out(n_, 0.0);
+    for (int32_t k = 0; k < na_; ++k) out[aidx_[k]] = ag_[k];
+    return out;
+}
 
 void Brain::reset_state() {
-    std::fill(v_.begin(), v_.end(), v0_);
-    std::fill(g_.begin(), g_.end(), Real(0));
     std::fill(ref_until_.begin(), ref_until_.end(), NEVER);
     for (int s = 0; s < n_slots_; ++s) {
         for (int32_t j : touched_[s]) { buf_[s][j] = 0; mark_[s][j] = 0; }
         touched_[s].clear();
     }
-    for (int32_t i : active_) active_flag_[i] = 0;
-    active_.clear();
+    for (int32_t k = 0; k < na_; ++k) slot_[aidx_[k]] = -1;
+    na_ = 0;
+    base_ = 0;
     std::fill(counts_.begin(), counts_.end(), 0);
     clear_spikes();
     step_ = 0;
@@ -194,64 +259,75 @@ void Brain::run_steps(int64_t steps) {
         const int64_t t = step_;
         auto tp = clk::now();
 
-        // keep the active list sorted now and then, for memory locality
-        if ((t & 63) == 0) std::sort(active_.begin(), active_.end());
-
-        const int na = static_cast<int>(active_.size());
-        int32_t* act = active_.data();
-        Real* v = v_.data();
-        Real* g = g_.data();
-        const int64_t* ru = ref_until_.data();
-        uint8_t* aflag = active_flag_.data();
-        spikes_now_.clear();
-        int keep = 0;
+        if (t - base_ >= (int64_t(1) << 30)) {  // keep relative times in int32
+            base_ += int64_t(1) << 29;
+            for (int32_t k = 0; k < na_; ++k) aru_[k] = rel(ref_until_[aidx_[k]]);
+        }
+        const int32_t na = na_;
+        Real* av = av_.data();
+        Real* ag = ag_.data();
+        const int32_t* aru = aru_.data();
+        const int32_t t32 = static_cast<int32_t>(t - base_);
+        const int32_t* aidx = aidx_.data();
         prof_[5] += static_cast<double>(na);
 
-        // (1)+(2) exact linear update of non-refractory neurons (refractory
-        // ones stay frozen), threshold test, snapping to rest, and dropping
-        // resting neurons from the list. Per-neuron, so fused into one pass.
-        auto finish = [&](int32_t i, bool refractory) {
-            if (!refractory) {
-                if (v[i] > vth) spikes_now_.push_back(i);
-                if (snap) {
-                    // g below eps adds < eps*B to v: negligible, and avoids
-                    // slow denormal arithmetic as g decays towards 0
-                    if (std::abs(g[i]) < eps) g[i] = 0;
-                    if (g[i] == 0 && std::abs(v[i] - v0) < eps) v[i] = v0;
-                }
-            }
-            if (v[i] == v0 && g[i] == 0) aflag[i] = 0;
-            else act[keep++] = i;
-        };
-        if (threads_ <= 1 || na < 4096) {
-            for (int k = 0; k < na; ++k) {
-                const int32_t i = act[k];
-                const bool refractory = t < ru[i];
-                if (!refractory) {
-                    const Real vi = v[i], gi = g[i];
-                    v[i] = v0 + (vi - v0) * A + gi * B;
-                    g[i] = gi * G;
-                }
-                finish(i, refractory);
-            }
-            lap(tp, prof_[0]);
-        } else {
+        // (1) exact linear update of the non-refractory active neurons
+        // (refractory ones stay frozen); contiguous slots, vectorised kernel
+        {
+            int32_t* aru32 = aru_.data();
+            auto run = [&](int32_t lo, int32_t hi) {
+                if (snap) update_kernel<true>(av, ag, aru32, lo, hi, t32, v0, A, B, G, eps);
+                else update_kernel<false>(av, ag, aru32, lo, hi, t32, v0, A, B, G, eps);
+            };
+            if (threads_ > 1 && na >= 8192) {
+                const int nt = threads_;
 #pragma omp parallel for schedule(static)
-            for (int k = 0; k < na; ++k) {
-                const int32_t i = act[k];
-                if (t >= ru[i]) {
-                    const Real vi = v[i], gi = g[i];
-                    v[i] = v0 + (vi - v0) * A + gi * B;
-                    g[i] = gi * G;
+                for (int c = 0; c < nt; ++c) {
+                    const int32_t lo = static_cast<int32_t>(static_cast<int64_t>(na) * c / nt);
+                    const int32_t hi = static_cast<int32_t>(static_cast<int64_t>(na) * (c + 1) / nt);
+                    run(lo, hi);
                 }
-            }
-            lap(tp, prof_[0]);
-            for (int k = 0; k < na; ++k) {
-                const int32_t i = act[k];
-                finish(i, t < ru[i]);
+            } else {
+                run(0, na);
             }
         }
-        active_.resize(keep);
+        lap(tp, prof_[0]);
+
+        // (2) threshold test on non-refractory neurons; neurons back at rest
+        // leave the active set (swap with the last slot, highest slot first)
+        spikes_now_.clear();
+        removed_.clear();
+        int32_t k0 = 0;
+#if defined(__AVX2__) && !defined(FLYBRAIN_DOUBLE)
+        {
+            // 8 at a time: bit masks of spikers and resting slots, then only
+            // the (rare) set bits are handled
+            const __m256 vvth = _mm256_set1_ps(vth), vv0 = _mm256_set1_ps(v0), zero = _mm256_setzero_ps();
+            const __m256i vt = _mm256_set1_epi32(t32);
+            for (; k0 + 8 <= na; k0 += 8) {
+                const __m256 vv = _mm256_loadu_ps(av + k0), gg = _mm256_loadu_ps(ag + k0);
+                const __m256 refr = _mm256_castsi256_ps(
+                    _mm256_cmpgt_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(aru + k0)), vt));
+                int ms = _mm256_movemask_ps(_mm256_andnot_ps(refr, _mm256_cmp_ps(vv, vvth, _CMP_GT_OQ)));
+                int mr = _mm256_movemask_ps(_mm256_and_ps(_mm256_cmp_ps(vv, vv0, _CMP_EQ_OQ), _mm256_cmp_ps(gg, zero, _CMP_EQ_OQ)));
+                while (ms) { unsigned long b; _BitScanForward(&b, static_cast<unsigned long>(ms)); spikes_now_.push_back(aidx[k0 + static_cast<int32_t>(b)]); ms &= ms - 1; }
+                while (mr) { unsigned long b; _BitScanForward(&b, static_cast<unsigned long>(mr)); removed_.push_back(k0 + static_cast<int32_t>(b)); mr &= mr - 1; }
+            }
+        }
+#endif
+        for (int32_t k = k0; k < na; ++k) {
+            if (av[k] > vth && t32 >= aru[k]) spikes_now_.push_back(aidx[k]);
+            if (av[k] == v0 && ag[k] == 0) removed_.push_back(k);
+        }
+        for (size_t r = removed_.size(); r-- > 0;) {
+            const int32_t k = removed_[r];
+            slot_[aidx_[k]] = -1;
+            const int32_t last = --na_;
+            if (k != last) {
+                aidx_[k] = aidx_[last]; av_[k] = av_[last]; ag_[k] = ag_[last]; aru_[k] = aru_[last];
+                slot_[aidx_[k]] = k;
+            }
+        }
         std::sort(spikes_now_.begin(), spikes_now_.end());
 
         lap(tp, prof_[1]);
@@ -265,8 +341,8 @@ void Brain::run_steps(int64_t steps) {
                 b[j] = 0;
                 mk[j] = 0;
                 if (t >= ref_until_[j] && x != 0) {
-                    g_[j] += x;
-                    activate(j);
+                    const int32_t sl = slot_[j] < 0 ? join(j) : slot_[j];
+                    ag_[sl] += x;
                 }
             }
             touched_[slot].clear();
@@ -295,17 +371,19 @@ void Brain::run_steps(int64_t steps) {
             if (unif(rng_) < pr) {
                 const int32_t i = poi_idx_[k];
                 if (t >= ref_until_[i]) {
-                    v_[i] += poi_w_;
-                    activate(i);
+                    const int32_t sl = slot_[i] < 0 ? join(i) : slot_[i];
+                    av_[sl] += poi_w_;
                 }
             }
         }
 
         // (5) reset
         for (int32_t i : spikes_now_) {
-            v_[i] = vrst;
-            g_[i] = 0;
+            const int32_t sl = slot_[i];  // spiking neurons are active
+            av_[sl] = vrst;
+            ag_[sl] = 0;
             ref_until_[i] = t + rfc_steps_[i];
+            aru_[sl] = rel(ref_until_[i]);
             ++counts_[i];
             if (record_) { spk_idx_.push_back(i); spk_step_.push_back(t); }
         }
