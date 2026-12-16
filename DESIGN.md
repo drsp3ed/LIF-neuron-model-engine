@@ -89,6 +89,11 @@ and after every speed change check that nothing changed**.
 | `build/`, `build_noavx2/` | CMake and Ninja's work folders: object files, build rules and the cache. Only needed to rebuild faster; safe to delete (the next build recreates them). | no |
 | `.git/` | Git's history (hidden). Holds every commit, the tag `reference-dense` and the branch `packed-active`. | (is git) |
 
+**Which one to import from:** normally `python/` (`sys.path.insert(0, "python")`,
+then `import flybrain`). Use `python_noavx2/` only to test the Pi's code path
+on the PC. The tests pick the folder from the `FLYBRAIN_DIR` environment
+variable and default to `python/`.
+
 ### What "AVX2" and "noavx2" mean
 
 A CPU normally does one calculation per instruction. **SIMD** instructions do
