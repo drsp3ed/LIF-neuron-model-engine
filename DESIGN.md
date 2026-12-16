@@ -7,6 +7,22 @@ usage instructions see [README.md](README.md).
 
 ---
 
+## 0. The big picture
+
+The fly brain demo has three layers:
+
+| Layer | What it is | Where it comes from |
+|---|---|---|
+| Data | Which neurons exist and who connects to whom (FlyWire v630) | Shiu's CSV + parquet files |
+| Rules | How each neuron behaves (the LIF equations and parameters) | Shiu's `model.py` |
+| Simulator | The program that applies the rules to the data, step by step | Brian2 before; **this engine** now |
+
+The engine replaces **only the simulator**. The data and the rules are Shiu's,
+unchanged. Brian2 remains the referee: every behaviour of the engine was checked
+against Brian2 running Shiu's own equations.
+
+---
+
 ## 1. What the engine has to do
 
 Shiu et al.'s model (`Drosophila_brain_model/model.py`) is a leaky
@@ -213,6 +229,23 @@ The order was measured from Brian2 and confirmed by the spike-exact tests:
 
 A detail that falls out of this order: input or a Poisson event on the same step
 a neuron spikes is wiped by the reset in step 5, just like in Brian2.
+
+These Brian2 behaviours were first measured with small probe networks
+(`brian2_probe.py`, written for the project plan, not part of this folder). The
+engine's tests confirm them on this PC's Brian2 2.5.1:
+
+| Behaviour | What it means for the engine |
+|---|---|
+| Delay | A spike at step `n` lands in the target's `g` at step `n + 18`, after that step's update, so the target's `v` first moves at step `n + 19`. |
+| Refractory drops input | Synaptic input arriving during the refractory period is thrown away. |
+| Reset clears `g` | A spike sets `v = -52 mV` and `g = 0`. The `w = 0` in Shiu's reset string is a harmless temporary that nothing uses. |
+| Poisson | One coin flip per step with probability `rate * dt`. An event adds 68.75 mV to `v` (far above the 7 mV gap), so the neuron spikes on the next step. Poisson-driven neurons have no refractory period. |
+| Threshold | Refractory neurons are never tested (Brian2 adds "and not refractory"). |
+
+The random number generator is seeded from the `seed` argument, so the same seed
+always gives exactly the same spikes. `reseed()` changes it, and `reset_state()`
+does not reset it, so trials in a loop differ. Brian2 uses its own generator, so
+the two are only compared statistically when Poisson input is on.
 
 The Python layer (`bindings.cpp`) adds:
 
@@ -449,3 +482,27 @@ threshold crossings analytically). Neither is needed for the current goal.
   count.
 - **Git history as a safety net.** The simpler version is kept as the tag
   `reference-dense`, and each optimisation is a separate commit.
+- **Memory-light converter.** The PC has 7.9 GB of RAM, so the converter reads
+  only the 3 columns it needs and stores compact types (int32 targets, float32
+  weights). The engine holds the whole v630 brain in about 200 MB.
+
+---
+
+## 8. Known limits and next steps
+
+- **The Pi build is untested.** The CMake path for ARM exists and the portable
+  loops are tested on the PC, but the speed on the Pi 5 (with the robot stack
+  running) still has to be measured.
+- **The full-brain Brian2 comparison is pending.** Full brain against Brian2
+  over 30 trials (Pearson r ≥ 0.99, same top 20, MN9) is waiting for Amil's
+  decision. It takes 30 to 60 minutes of PC time. So far the full brain has
+  matched the expected MN9 rate (83.8 Hz against about 84 Hz), and the logic is
+  proven spike-exact on smaller networks.
+- **Snapping** (section 5.4) is the one deliberate difference from Brian2 in the
+  float32 build. It changes values by less than 1e-5 mV.
+- **Learning is not implemented.** Following the decision "innate first,
+  learning as a bonus", the engine has no dopamine or plasticity yet. It would
+  be added later as extra functions (for example `apply_dopamine`,
+  `save_weights`) without changing the core described here.
+- **Spike delivery** is now the largest cost. It can be optimised further if
+  the Pi needs it.
