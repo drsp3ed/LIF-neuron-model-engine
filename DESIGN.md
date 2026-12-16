@@ -168,6 +168,52 @@ In file order:
   - The module name comes from `FLYBRAIN_MODULE`, set by CMake, so one source
     file builds both `flybrain` and `flybrain64`.
 
+### Who calls what
+
+```
+Python: flybrain.Brain("data/v630.bin", seed=1)
+  bindings.cpp  make_params()           keyword args -> Params
+                Brain(path, ...)        (GIL released while loading)
+  brain.cpp       read header + arrays, weights *= w_syn
+                  init()                constants, delay slots, allocate state
+  bindings.cpp  build_map()             FlyWire ID -> index dictionary
+
+Python: brain.set_input_rates(ids, 150.0)
+  bindings.cpp  resolve(ids)            IDs -> indices
+  brain.cpp     set_input_rates()       poi_idx_/poi_p_, refractory 0
+
+Python: brain.run(50.0)
+  bindings.cpp  ms_to_steps(50) = 500   (GIL released)
+  brain.cpp     run_steps(500): per step
+                  update_kernel()       1. update
+                  scan + swap-removal   2. threshold, leave active set
+                  buffer slot t%19      3. deliver (join() newcomers), queue spikes at t+18
+                  coin flips            4. Poisson (join() newcomers)
+                  reset                 5. v, g, refractory end, counts, spike record
+
+Python: brain.spike_counts([MN9])
+  bindings.cpp  resolve(), read counts_, clear them
+```
+
+### Small choices and their reasons
+
+- **Spikes are sorted by index each step.** That is Brian2's order. It also
+  makes the order in which inputs are added into the buffer the same every run,
+  so float rounding is reproducible.
+- **`indptr` is int64** while targets are int32. Targets are neuron numbers
+  (< 2^31), but the connection count of a future, larger connectome could
+  exceed 2^31.
+- **The delay buffer is a full N-sized array per slot**, not a hash map. Adding
+  input is then a single `+=` with no lookup. The `mark_` bytes keep each
+  neuron in the `touched_` list at most once. Memory cost: about 10 MB for 19
+  slots.
+- **Everything is allocated in `init()`**, at full size. The time loop never
+  allocates, so its speed doesn't depend on the memory allocator.
+- **Parameters are checked by name** in Python (`make_params`). A typo such as
+  `wsyn=` raises an error instead of being ignored silently.
+- **`run(ms)` refuses fractions of a step**, so you never silently simulate a
+  different duration than you asked for.
+
 ---
 
 ## 3. Data layout and the important variables
