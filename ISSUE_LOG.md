@@ -442,11 +442,19 @@ for the brain to go quiet, whatever the frame length, because that is how long
 the voltages take to decay. The first "nothing seen" frame after a ball is
 therefore expensive by nature, and only the frames after it are free.
 
+### A third cause, found the same day
+
+The engine was never using the Pi's vector instructions (NEON) at all. DESIGN.md
+said the two main loops would be vectorised on ARM, and the compiler did not do
+it. Those two loops are about 90% of the compute time in the scenes we measured.
+Hand-written NEON versions are in PR 3, together with `tools/engine_bench.py`.
+They give bit-identical results on an emulated ARM processor, but the speed-up
+on the Pi has not been measured yet, so these numbers may all improve.
+
 ### Still open
 
-- A and B are over budget. The engine thread is looking at hand-written NEON
-  code for the Pi's processor (the engine already has hand-written AVX2 for
-  x86), which is the main remaining lever.
+- A and B are over budget on the engine as measured. PR 3 may change that; it
+  needs to be run on the Pi before we know.
 - Setting D, 50 ms of brain time per frame, is inside the budget at 101 ms and
   steers correctly once the decoder stops averaging across a change of scene
   (see entry 7 if that is written up separately). That is the fallback if NEON
