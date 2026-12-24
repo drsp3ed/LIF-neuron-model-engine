@@ -15,16 +15,31 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(FLYBRAIN_NO_NEON) && !defined(FLYBRAIN_DOUBLE)
+#include <arm_neon.h>
+#define FB_NEON 1
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 static inline int fb_ctz(unsigned x) { unsigned long b; _BitScanForward(&b, x); return static_cast<int>(b); }
 #else
 static inline int fb_ctz(unsigned x) { return __builtin_ctz(x); }
 #endif
+// Ask the CPU to fetch memory that is needed a little later. Only a hint: it
+// never changes a result.
+#if defined(__GNUC__) || defined(__clang__)
+#define FB_PREFETCH(p) __builtin_prefetch(p, 1)
+#elif defined(_M_X64)
+#define FB_PREFETCH(p) _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0)
+#else
+#define FB_PREFETCH(p) ((void)0)
+#endif
 
 namespace flybrain {
 
 static constexpr int64_t NEVER = std::numeric_limits<int64_t>::min() / 4;
+// Spike delivery jumps around in memory; look this many targets ahead.
+static constexpr int64_t AHEAD = 16;
 
 // Update kernel: exact linear step for non-refractory slots, plain loops over
 // restrict pointers so the compiler can vectorise them.
@@ -60,6 +75,27 @@ static void update_kernel(Real* FB_RESTRICT av, Real* FB_RESTRICT ag, const int3
         const __m256 refr = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(aru + k)), vt));
         _mm256_storeu_ps(av + k, _mm256_blendv_ps(vn, vi, refr));
         _mm256_storeu_ps(ag + k, _mm256_blendv_ps(gn, gi, refr));
+    }
+#elif defined(FB_NEON)
+    // The same for ARM, 4 neurons at a time. GCC does not vectorise the scalar
+    // loop below by itself ("control flow in loop"). vcaltq(a, b): |a| < |b|.
+    const float32x4_t vv0 = vdupq_n_f32(v0), vA = vdupq_n_f32(A), vB = vdupq_n_f32(B), vG = vdupq_n_f32(G);
+    const float32x4_t veps = vdupq_n_f32(eps), vrest = vdupq_n_f32(veps_rest);
+    const int32x4_t vt = vdupq_n_s32(t);
+    for (; k + 4 <= hi; k += 4) {
+        const float32x4_t vi = vld1q_f32(av + k), gi = vld1q_f32(ag + k);
+        float32x4_t vn = vaddq_f32(vaddq_f32(vv0, vmulq_f32(vsubq_f32(vi, vv0), vA)), vmulq_f32(gi, vB));
+        float32x4_t gn = vmulq_f32(gi, vG);
+        if (SNAP) {
+            const uint32x4_t gsmall = vcaltq_f32(gn, veps);
+            gn = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(gn), gsmall));
+            const uint32x4_t vsmall = vandq_u32(vceqzq_f32(gn), vcaltq_f32(vsubq_f32(vn, vv0), vrest));
+            vn = vbslq_f32(vsmall, vv0, vn);
+        }
+        // refractory: aru > t
+        const uint32x4_t refr = vcgtq_s32(vld1q_s32(aru + k), vt);
+        vst1q_f32(av + k, vbslq_f32(refr, vi, vn));
+        vst1q_f32(ag + k, vbslq_f32(refr, gi, gn));
     }
 #endif
     for (; k < hi; ++k) {
@@ -311,6 +347,10 @@ void Brain::run_steps(int64_t steps) {
         spikes_now_.clear();
         removed_.clear();
         int32_t k0 = 0;
+        auto check = [&](int32_t k) {
+            if (av[k] > vth && t32 >= aru[k]) spikes_now_.push_back(aidx[k]);
+            if (av[k] == v0 && ag[k] == 0) removed_.push_back(k);
+        };
 #if defined(__AVX2__) && !defined(FLYBRAIN_DOUBLE)
         {
             // 8 at a time: bit masks of spikers and resting slots, then only
@@ -327,11 +367,25 @@ void Brain::run_steps(int64_t steps) {
                 while (mr) { removed_.push_back(k0 + fb_ctz(static_cast<unsigned>(mr))); mr &= mr - 1; }
             }
         }
-#endif
-        for (int32_t k = k0; k < na; ++k) {
-            if (av[k] > vth && t32 >= aru[k]) spikes_now_.push_back(aidx[k]);
-            if (av[k] == v0 && ag[k] == 0) removed_.push_back(k);
+#elif defined(FB_NEON)
+        {
+            // 8 at a time: is there any spiker or resting slot? Only then
+            // look at the 8 one by one (rare)
+            const float32x4_t vvth = vdupq_n_f32(vth), vv0 = vdupq_n_f32(v0);
+            const int32x4_t vt = vdupq_n_s32(t32);
+            auto events = [&](int32_t k) {
+                const float32x4_t vv = vld1q_f32(av + k), gg = vld1q_f32(ag + k);
+                const uint32x4_t refr = vcgtq_s32(vld1q_s32(aru + k), vt);
+                return vorrq_u32(vbicq_u32(vcgtq_f32(vv, vvth), refr), vandq_u32(vceqq_f32(vv, vv0), vceqzq_f32(gg)));
+            };
+            for (; k0 + 8 <= na; k0 += 8) {
+                const uint32x4_t ev = vorrq_u32(events(k0), events(k0 + 4));
+                if (vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(ev)), 0) == 0) continue;
+                for (int32_t k = k0; k < k0 + 8; ++k) check(k);
+            }
         }
+#endif
+        for (int32_t k = k0; k < na; ++k) check(k);
         for (size_t r = removed_.size(); r-- > 0;) {
             const int32_t k = removed_[r];
             slot_[aidx_[k]] = -1;
@@ -349,7 +403,17 @@ void Brain::run_steps(int64_t steps) {
         {
             std::vector<Real>& b = buf_[slot];
             std::vector<uint8_t>& mk = mark_[slot];
-            for (int32_t j : touched_[slot]) {
+            const std::vector<int32_t>& due = touched_[slot];
+            const size_t ndue = due.size();
+            for (size_t q = 0; q < ndue; ++q) {
+                if (q + AHEAD < ndue) {
+                    const int32_t next = due[q + AHEAD];
+                    FB_PREFETCH(&b[next]);
+                    FB_PREFETCH(&mk[next]);
+                    FB_PREFETCH(&ref_until_[next]);
+                    FB_PREFETCH(&slot_[next]);
+                }
+                const int32_t j = due[q];
                 const Real x = b[j];
                 b[j] = 0;
                 mk[j] = 0;
@@ -368,7 +432,12 @@ void Brain::run_steps(int64_t steps) {
             std::vector<int32_t>& tl = touched_[out];
             for (int32_t i : spikes_now_) {
                 if (silenced_[i]) continue;
-                for (int64_t e = indptr_[i]; e < indptr_[i + 1]; ++e) {
+                const int64_t end = indptr_[i + 1];
+                for (int64_t e = indptr_[i]; e < end; ++e) {
+                    if (e + AHEAD < end) {
+                        FB_PREFETCH(&b[indices_[e + AHEAD]]);
+                        FB_PREFETCH(&mk[indices_[e + AHEAD]]);
+                    }
                     const int32_t j = indices_[e];
                     b[j] += w_[e];
                     if (!mk[j]) { mk[j] = 1; tl.push_back(j); }

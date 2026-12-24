@@ -14,15 +14,16 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c "import pybind11; print(pybind
                 OUTPUT_VARIABLE pybind11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
 find_package(pybind11 CONFIG REQUIRED)
 
-# AVX2 kernels on x86-64 (default ON there); everywhere else, and with
-# -DFLYBRAIN_AVX2=OFF, the portable loops are used (the compiler vectorises
-# them itself, e.g. NEON on the Pi 5).
+# AVX2 kernels on x86-64 and NEON kernels on 64-bit ARM (the Pi 5), each ON by
+# default. With -DFLYBRAIN_AVX2=OFF or -DFLYBRAIN_NEON=OFF the slower portable
+# loops are used; the results are the same.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|amd64")
   set(FLYBRAIN_X86 ON)
 else()
   set(FLYBRAIN_X86 OFF)
 endif()
 option(FLYBRAIN_AVX2 "Use AVX2 kernels (x86-64 CPUs from ~2013 on)" ${FLYBRAIN_X86})
+option(FLYBRAIN_NEON "Use NEON kernels (64-bit ARM CPUs)" ON)
 
 if(MSVC)
   set(FLYBRAIN_OPT /O2 /fp:precise /fp:contract-)
@@ -53,6 +54,9 @@ foreach(variant flybrain flybrain64)
     target_compile_definitions(${variant} PRIVATE FLYBRAIN_DOUBLE)
   endif()
   target_compile_options(${variant} PRIVATE ${FLYBRAIN_OPT})
+  if(NOT FLYBRAIN_NEON)
+    target_compile_definitions(${variant} PRIVATE FLYBRAIN_NO_NEON)
+  endif()
   if(OpenMP_CXX_FOUND)
     target_link_libraries(${variant} PRIVATE OpenMP::OpenMP_CXX)
   endif()

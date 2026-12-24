@@ -13,14 +13,15 @@ time.
   threshold `v > v_th` (not while refractory), delayed input into g (dropped
   while refractory), Poisson events into v, reset (v = v_rst, g = 0).
 - Only neurons that are not exactly at rest are updated (the "active set").
-  Their state is packed in contiguous arrays, and on x86-64 the update and
-  threshold loops use AVX2.
+  Their state is packed in contiguous arrays, and the update and threshold
+  loops use AVX2 on x86-64 and NEON on 64-bit ARM.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `tools/convert_connectome.py` | Shiu's CSV + parquet to `data/v630.bin` (CSR by presynaptic neuron) |
+| `tools/engine_bench.py` | where the time goes, and old build against new |
 | `src/brain.hpp`, `src/brain.cpp` | the engine |
 | `src/bindings.cpp` | pybind11 module |
 | `tests/` | Brian2 comparisons, sugar experiment |
@@ -45,9 +46,17 @@ cmake --build build -j4
 cp build/flybrain*.so python/
 ```
 
-On aarch64 this compiles with `-O3 -ffp-contract=off -mcpu=cortex-a76` and the
-portable loops (set `-DFLYBRAIN_CPU=...` for another ARM core). AVX2 is used
-only on x86-64 and can be turned off with `-DFLYBRAIN_AVX2=OFF`.
+On aarch64 this compiles with `-O3 -ffp-contract=off -mcpu=cortex-a76` and NEON
+loops (set `-DFLYBRAIN_CPU=...` for another ARM core). AVX2 is used only on
+x86-64. Turn them off with `-DFLYBRAIN_NEON=OFF` or `-DFLYBRAIN_AVX2=OFF`; the
+results stay the same, only slower.
+
+To compare a new build with the one you have, copy `python/` to `python_old/`
+before building, then:
+
+```
+python3 tools/engine_bench.py python_old python
+```
 
 Two modules are built: `flybrain` (float32 state, fast) and `flybrain64`
 (float64 state, for spike-exact tests against Brian2).
