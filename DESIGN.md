@@ -63,6 +63,7 @@ and after every speed change check that nothing changed**.
 | File | Purpose |
 |---|---|
 | `tools/convert_connectome.py` | Reads Shiu's two data files once and writes our own binary network file (`data/v630.bin`). The completeness CSV gives the list of neurons; its row order is the "Brian index" Shiu uses everywhere. The connectivity parquet gives one row per connection. Only three columns are read (`Presynaptic_Index`, `Postsynaptic_Index`, `Excitatory x Connectivity`), which keeps memory low on an 8 GB PC. The connections are sorted by presynaptic neuron (a *stable* sort, so the file order inside each neuron is kept) and stored in CSR form (see section 3). It also has `write_network()`, a helper to write any small hand-made network. It takes 3.7 s for v630. |
+| `tools/engine_bench.py` | Runs the ball scenes on the full brain and splits each frame's time into update, threshold scan, delivery, and Poisson + reset. Given two build folders, it compares their speed and checks that spikes and final state are identical. |
 | `tests/brian_ref.py` | The referee. Builds a network from plain arrays in **real Brian2**, using Shiu's equations, reset string, refractory rule, synapses and `PoissonInput` copied from `model.py`, and returns every spike as (neuron, step). `to_csr()` turns the same arrays into the engine's format, so both simulators run the identical network. It uses Brian2's `numpy` code generation, so the small tests don't need Cython compilation. |
 | `tests/test_exact.py` | Spike-exact test. No random input; some neurons simply start above threshold. Runs 8 networks in Brian2 and in the engine and requires every spike to land on the same step. (1) A 7-neuron chain built to hit the tricky rules: input arriving during the refractory period, a mix of excitatory and inhibitory input, and a silenced neuron. (2) A copy of it with neuron 5 silenced. (3) Six random 1,000-neuron networks of 3 strengths (from "dies out" to 37,000+ spikes in 300 ms). Each is checked three ways: float64 exact (`snap_eps=0`), float64 with snapping, and float32 (information only, see 5.5). |
 | `tests/test_poisson.py` | With Poisson input the spikes are random, so here firing *rates* are compared. A random 1,000-neuron network, 20 neurons driven at 150 Hz, 10 trials of 1 s in each simulator. It passes when the Pearson correlation of per-neuron rates is at least 0.95 (we get 0.9996) and also reports the top-20 overlap. |
@@ -158,8 +159,8 @@ In file order:
 1. **Includes and helpers.** `NEVER` (a "long ago" time, meaning never spiked)
    and `fb_ctz()` (index of the lowest set bit, used by the AVX2 scan).
 2. **`update_kernel<SNAP>()`**: the hot loop of step 1 (section 4). An AVX2
-   part handles 8 neurons at a time on x86; a plain loop handles the rest, and
-   everything on ARM. It is a template, so the "snap or not" choice is made
+   part handles 8 neurons at a time on x86 and a NEON part 4 at a time on 64-bit
+   ARM (the Pi); a plain loop handles the rest. It is a template, so the "snap or not" choice is made
    once at compile time instead of in every iteration. `FB_RESTRICT` tells the
    compiler the arrays don't overlap.
 3. **`to_steps()`, `read_into()`**: rounding helper, and reading one array
@@ -186,7 +187,7 @@ In file order:
     flush-to-zero (restored automatically at the end) and loads the constants
     into local variables. Each step then runs the five phases of section 4:
     update kernel (optionally split across OpenMP threads), threshold and rest
-    scan (AVX2 or plain) with swap-removal, delayed delivery and queueing,
+    scan (AVX2, NEON or plain) with swap-removal, delayed delivery and queueing,
     Poisson coin flips, and reset with spike recording. `lap()` adds each
     phase's time to `prof_`.
 
@@ -630,12 +631,53 @@ larger stimuli or on the Pi.
 
 ### Portable build for the Pi
 
-The AVX2 code only exists on x86-64. Everywhere else (and with `build.bat
-noavx2`) the plain C++ loops are used, with identical arithmetic. On the PC the
-portable build runs at 0.46 s per simulated second, because MSVC leaves those
-loops scalar. On the Pi, GCC with `-O3 -mcpu=cortex-a76` can vectorise them for
-ARM NEON by itself. ARM has no `_mm_setcsr`, but snapping already keeps `g` out
-of the denormal range.
+The AVX2 code only exists on x86-64. Without it (`build.bat noavx2`) the plain
+C++ loops are used, with identical arithmetic. On the PC the portable build runs
+at 0.46 s per simulated second, because MSVC leaves those loops scalar. ARM has
+no `_mm_setcsr`, but snapping already keeps `g` out of the denormal range.
+
+### NEON loops for the Pi
+
+At first I expected GCC to turn the plain loops into NEON code by itself on the
+Pi. It doesn't: its report (`-fopt-info-vec-missed`) says "not vectorized:
+control flow in loop", so the Pi was computing one neuron at a time.
+
+With the ball scenes (`tools/engine_bench.py`), 10,000 to 35,000 neurons are
+active, and the plain build spends about 90% of its time on them: 61% in the
+update and 27% in the threshold and rest scan, against 11% in spike delivery
+(measured on a cloud x86 machine). So the update and the scan now have NEON
+versions with the same operations in the same order as the AVX2 ones:
+
+- **Update:** 4 neurons at a time instead of 8, because NEON registers hold 4
+  floats.
+- **Scan:** NEON has no cheap way to turn a comparison into a bit mask, so it
+  only asks "is there a spiker or a neuron at rest among these 8?". The answer
+  is nearly always no. If it is yes, the 8 are checked one by one.
+
+Merging the two into one pass was considered again. A model of the Pi's
+processor (`llvm-mca`) put the gain at about 3%, so they stay separate.
+
+`-DFLYBRAIN_NEON=OFF` gives the plain loops back, for comparison.
+
+### Prefetching in spike delivery
+
+Each spike reaches about 115 targets scattered over the whole brain, so the CPU
+often waits for memory. The targets are known in advance, so the engine now asks
+for the memory of the target 16 places ahead (`FB_PREFETCH`). It is only a hint
+to the CPU and never changes a result. On the cloud x86 machine it cut the
+delivery time by about a quarter to a third, on the Pi by 15%.
+
+### Measured on the Pi 5 (ball scenes, setting A, engine only)
+
+| Time over all 13 frames (1.3 s of brain time) | Plain loops | NEON + prefetching |
+|---|---|---|
+| Update | 835 ms | 284 ms |
+| Threshold and rest scan | 381 ms | 132 ms |
+| Spike delivery | 188 ms | 159 ms |
+| Total | 1,410 ms | 580 ms |
+| Worst frame (100 ms of brain time) | 249 ms | 101 ms |
+
+Spikes and final state are identical.
 
 ### Where the time goes now (per simulated second)
 
@@ -646,9 +688,9 @@ of the denormal range.
 | Spike delivery (about 13,600 spikes, each to about 115 targets) | 0.06 s |
 | Poisson and reset | 0.005 s |
 
-Delivery is now the largest part. The next options are prefetching targets, or
-the event-driven design (only update a neuron when input arrives, and predict
-threshold crossings analytically). Neither is needed for the current goal.
+These are PC numbers from the sugar experiment, before prefetching. Delivery is
+the largest part there. The next option is the event-driven design (only update a neuron when input arrives, and predict
+threshold crossings analytically). It is not needed for the current goal.
 
 ---
 
@@ -683,9 +725,9 @@ threshold crossings analytically). Neither is needed for the current goal.
 
 ## 8. Known limits and next steps
 
-- **The Pi build is untested.** The CMake path for ARM exists and the portable
-  loops are tested on the PC, but the speed on the Pi 5 (with the robot stack
-  running) still has to be measured.
+- **The Pi has not been timed with the robot software running since the NEON
+  loops were added.** The engine alone needs up to 101 ms for 100 ms of brain
+  time in the ball scenes (section 6).
 - **The full-brain Brian2 comparison is pending.** Full brain against Brian2
   over 30 trials (Pearson r ≥ 0.99, same top 20, MN9) is waiting for Amil's
   decision. It takes 30 to 60 minutes of PC time. So far the full brain has

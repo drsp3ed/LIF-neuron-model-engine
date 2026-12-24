@@ -6,11 +6,11 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 
 | # | Found | Issue | Status |
 |---|---|---|---|
-| 1 | 24 Dec 2026 | [Engine stays slow after the blue ball disappears](#1-engine-stays-slow-after-the-blue-ball-disappears) | Fixed in code, still to be checked on the Pi |
+| 1 | 24 Dec 2026 | [Engine stays slow after the blue ball disappears](#1-engine-stays-slow-after-the-blue-ball-disappears) | Fixed, test passes on the Pi, live blue-ball test still to be repeated |
 | 2 | 24 Dec 2026 | [Green ball gives no clear turn direction](#2-green-ball-gives-no-clear-turn-direction) | Fixed in simulation, not yet tested on the robot |
 | 3 | 24 Dec 2026 | [The two sides of the brain are not mirror images](#3-the-two-sides-of-the-brain-are-not-mirror-images) | Worked around in simulation, not yet tested on the robot |
 | 4 | 24 Dec 2026 | [Smell inputs set the whole brain alight](#4-smell-inputs-set-the-whole-brain-alight) | Avoided by using vision inputs instead |
-| 5 | 24 Dec 2026 | [The brain is too slow per camera frame on the Pi](#5-the-brain-is-too-slow-per-camera-frame-on-the-pi) | Open |
+| 5 | 24 Dec 2026 | [The brain is too slow per camera frame on the Pi](#5-the-brain-is-too-slow-per-camera-frame-on-the-pi) | Fixed for setting A, still to be checked with the camera and ROS running |
 | 6 | 24 Dec 2026 | [P9 does not fire for a ball to one side](#6-p9-does-not-fire-for-a-ball-to-one-side) | Worked around by deciding "walk forward" outside the brain |
 
 Problems solved while the engine was first being built are in
@@ -22,8 +22,8 @@ Problems solved while the engine was first being built are in
 
 **Found:** 24 Dec 2026, in a log recorded on the Pi on 17 Dec 2026
 **Part:** C++ brain engine (`src/brain.cpp`), float32 build
-**Status:** fixed in code and tested on small networks. Still to be checked on
-the Pi with the full brain.
+**Status:** fixed. The test passes on the Pi too. The live blue-ball test still has
+to be repeated.
 
 ### What we saw
 
@@ -105,8 +105,10 @@ engine and passes on the new one, so this bug cannot come back unnoticed.
 ### Still open
 
 - Repeat the N04 test on the Pi with the full brain. We expect the 137 ms to
-  drop to about 1 ms, but the link between this bug and all of the 137 ms is a
-  conclusion from the small networks, not yet a measurement.
+  drop to about 1 ms, but only one or two frames after blue disappears, because
+  active neurons need 150 to 200 ms to get back to rest (issue 5). The link
+  between this bug and all of the 137 ms is a conclusion from the small networks,
+  not yet a measurement.
 - This does not solve the 164 ms while blue is visible. Those neurons really are
   busy.
 
@@ -357,7 +359,8 @@ before blaming our own.
 **Found:** 24 Dec 2026, timing the chosen inputs on the Raspberry Pi with
 `tools/pi_timing.py` and `tools/pi_tune.py`, engine only, no ROS and no motors.
 **Part:** the C++ brain engine on the Pi, and how much of the brain we drive
-**Status:** open.
+**Status:** fixed for setting A, engine alone. Still to be checked with the camera
+and ROS running.
 
 ### What we saw
 
@@ -442,29 +445,143 @@ for the brain to go quiet, whatever the frame length, because that is how long
 the voltages take to decay. The first "nothing seen" frame after a ball is
 therefore expensive by nature, and only the frames after it are free.
 
-### A third cause, found the same day
+### A third cause, found the same day: one neuron at a time
 
-The engine was never using the Pi's vector instructions (NEON) at all. DESIGN.md
-said the two main loops would be vectorised on ARM, and the compiler did not do
-it. Those two loops are about 90% of the compute time in the scenes we measured.
-Hand-written NEON versions are in PR 3, together with `tools/engine_bench.py`.
-They give bit-identical results on an emulated ARM processor, but the speed-up
-on the Pi has not been measured yet, so these numbers may all improve.
+The engine was never using the Pi's vector instructions (NEON). The next
+sections tell how we found that, what we changed, and what it gave (PR 3).
+
+### How we made the engine faster
+
+**Step 1: profile before changing anything.** `tools/engine_bench.py` plays
+setting A's 13 scenes on the full brain (127,400 neurons, 14.7 million
+connections) and splits the time of every frame into the phases of a time step.
+In the plain build, on the Pi:
+
+| Phase | What it does | Share of the time |
+|---|---|---|
+| Update | moves `v` and `g` of every active neuron 0.1 ms forward | 59% |
+| Check | looks for neurons that spike or are back at rest | 27% |
+| Delivery | adds each spike to all neurons it connects to | 13% |
+| Input and reset | random input spikes, reset after a spike | less than 1% |
+
+A frame of 100 ms is 1,000 time steps, and up to 35,000 neurons were active on
+average, so the first two phases handle up to 35 million neurons per frame.
+They were the ones to speed up.
+
+**Step 2: find out why these loops were slow.** The Pi 5's processor
+(Cortex-A76) has 128-bit registers that hold 4 float32 numbers, and NEON
+instructions that calculate with all 4 at once. This is called SIMD: single
+instruction, multiple data. DESIGN.md said the compiler would use them by itself.
+We asked the compiler for its report (`-fopt-info-vec-missed`), and it said:
+
+    not vectorized: control flow in loop
+
+The loops contain decisions: is this neuron refractory, is `g` almost zero, is
+`v` almost at rest? A plain loop jumps to different code depending on the
+answer. Four neurons in one register can't jump to different places, and the
+compiler did not manage to rewrite the loop without jumps. So it handled one
+neuron at a time. The PC never had this problem, because its version of these
+loops (AVX2, 8 neurons at a time) was already written by hand.
+
+**Step 3: write the two loops by hand with NEON** (`src/brain.cpp`).
+
+- **Update, 4 neurons at a time.** The jumps are replaced by masks. For each
+  decision, the code calculates both outcomes for all 4 neurons, compares, and
+  gets a mask with all bits 1 for "yes" and all bits 0 for "no". A select
+  instruction then picks the right outcome for each neuron.
+- **Check, 8 neurons at a time.** It only asks: does any of these 8 spike, or is
+  any back at rest? The answer is nearly always no, and all 8 are done. If it is
+  yes, the 8 are looked at one by one with the plain code.
+
+**Step 4: prefetching in spike delivery.** One spike goes to about 115 neurons
+on average, and they are scattered over the whole brain, so their data is
+scattered over the memory. Main memory is much slower than the processor, which
+often has to wait for it. But the list of targets is known in advance, so the
+engine now asks for the data of the target 16 places ahead while it works on the
+current one. By the time it gets there, the data has often arrived. A prefetch
+is only a hint to the processor and cannot change a result.
+
+**Tried on paper and dropped:** doing the update and the check in one pass. A
+model of the processor (`llvm-mca`) predicted a gain of only about 3%, which was
+not worth more complicated code.
+
+### Results on the Pi
+
+`tools/engine_bench.py`, setting A (blue 10 cells, green 60, 100 ms frames), old
+build against new, engine only, one processor core:
+
+| Time over all 13 frames | Before NEON | With NEON | Faster by |
+|---|---|---|---|
+| Updating active neurons | 835 ms | 284 ms | 2.9x |
+| Checking for spikes and rest | 381 ms | 132 ms | 2.9x |
+| Delivering spikes | 188 ms | 159 ms | 1.2x |
+| Total | 1,410 ms | 580 ms | 2.4x |
+| **Worst frame** | **249 ms** | **101 ms** | 2.5x |
+
+Setting A is now well inside the 200 ms budget. Its worst frame over the whole
+day:
+
+| Engine | Worst frame, setting A |
+|---|---|
+| Original | 333 ms |
+| With the issue 1 fix (stuck neurons) | 243 ms |
+| With NEON and prefetching too | 101 ms |
+
+(The 249 ms in the table above and the 243 ms here are the same engine, measured
+with two different scripts.)
+
+### Why 3x and not 4x
+
+- **NEON needs more instructions per round.** The plain update loop takes about
+  21 instructions for 1 neuron. The NEON loop takes 25 for 4 neurons, partly
+  because it always calculates both outcomes of every decision. That is 3.4
+  times fewer instructions per neuron, not 4.
+- **The plain code was not strictly one thing at a time either.** The processor
+  can start up to 4 simple instructions at once, but only 2 NEON calculations.
+
+In time, the update went from 3.8 to 1.3 nanoseconds per neuron per step, about
+9 to 3 clock cycles at 2.4 GHz. The processor model gives 2.6 cycles for the NEON
+loop, assuming it never waits for memory. So the new loop is close to what this
+design can reach, and waiting for memory costs it little.
+
+The total improved by less than 3x (2.4x) because delivery only became 1.2x
+faster. Speeding up one part makes the rest count for more: delivery was 13% of
+the time and is now 27%. This is known as Amdahl's law.
+
+### How we checked that the results are identical
+
+The NEON loops do the same float32 operations in the same order as the other
+versions. The build also forbids combining a multiplication and an addition into
+one instruction (`-ffp-contract=off`), because that rounds differently. So the
+results should be equal to the last bit, and we tested exactly that:
+
+| Check | Result |
+|---|---|
+| Full brain, 13 scenes, on an emulated ARM processor against the old engine on x86 | every spike and every final `v` and `g` identical |
+| The same with 4 threads | identical |
+| Exact mode (`snap_eps=0`), 4 scenes, NEON against plain loops | identical |
+| Comparisons with Brian2 (`test_exact.py`, `test_poisson.py`) on x86 | pass |
+| Old build against new on the real Pi, 13 scenes | identical |
+
+The emulator let us find mistakes without a Pi, but it says nothing about speed.
+Only the Pi could show that.
 
 ### Still open
 
-- A and B are over budget on the engine as measured. PR 3 may change that; it
-  needs to be run on the Pi before we know.
-- Setting D, 50 ms of brain time per frame, is inside the budget at 101 ms and
-  steers correctly once the decoder stops averaging across a change of scene
-  (see entry 7 if that is written up separately). That is the fallback if NEON
-  does not arrive in time.
+- Measure again with the camera and ROS running, because they share the
+  processor with the brain.
+- Settings B, C and D have not been measured with the NEON version.
+- If we need more speed, spike delivery matters more than before. The engine also
+  uses only one of the Pi's 4 cores.
 
 ### Lesson for the report
 
-Measure on the machine that will run it. The laptop figures were three times too
-optimistic, and the one scene we were least attached to, walking forward, was
-the most expensive of all.
+- Measure on the machine that will run it. The laptop figures were three times
+  too optimistic, and the one scene we were least attached to, walking forward,
+  was the most expensive of all.
+- Don't assume the compiler did something. Ask it for its report.
+- Profile first. Without the profile we might have worked on spike delivery,
+  which was only 13% of the time.
 
 ---
 
