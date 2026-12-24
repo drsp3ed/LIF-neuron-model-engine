@@ -24,6 +24,7 @@ time.
 | `src/brain.hpp`, `src/brain.cpp` | the engine |
 | `src/bindings.cpp` | pybind11 module |
 | `tests/` | Brian2 comparisons, sugar experiment |
+| `ISSUE_LOG.md` | errors and issues we found, with cause and fix |
 | `build.bat` | Windows build (MSVC + VS-bundled CMake/Ninja) |
 
 ## Build
@@ -95,6 +96,7 @@ Run from `flydog_engine` with the `brian2` conda env
 ```
 python tests\test_exact.py      :: spike-exact vs Brian2, no Poisson input
 python tests\test_poisson.py    :: firing rates vs Brian2 with Poisson input
+python tests\test_rest.py       :: neurons go back to rest after input stops (no Brian2 needed)
 python tests\sugar_test.py 5 1  :: full brain, sugar at 150 Hz: 5 trials, 1 thread
 ```
 
@@ -116,7 +118,7 @@ active neurons (0.39 ns per neuron per step), threshold and rest check 0.03 s,
 spike delivery 0.06 s, Poisson and reset 0.005 s. More threads add little at
 this size.
 
-The float32 build snaps |g| < 1e-5 mV to 0, and v within 1e-5 mV of rest (with
+The float32 build snaps |g| < 1e-5 mV to 0, and v within 7.6e-4 mV of rest (with
 g = 0) to rest. This avoids slow denormal arithmetic and lets neurons leave the
 active set. The exact tests use `snap_eps=0`.
 

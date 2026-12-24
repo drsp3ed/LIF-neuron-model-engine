@@ -27,9 +27,10 @@ struct Params {
     double w_syn = 0.275;  // mV per synapse
     double f_poi = 250.0;  // Poisson weight factor
     double dt = 0.1;       // ms
-    // |g| < snap_eps mV is set to 0, and a neuron with g = 0 within snap_eps
-    // of rest is set exactly to rest and leaves the active set. Must exceed
-    // float32 resolution at -52 mV (3.8e-6). 0 = exact (never snap).
+    // |g| < snap_eps mV is set to 0, and a neuron with g = 0 within v_snap_
+    // of rest is set exactly to rest and leaves the active set. v_snap_ is
+    // snap_eps or, if larger, the distance float rounding needs (7.6e-4 mV in
+    // float32, see init()). 0 = exact (never snap).
     double snap_eps = 1e-5;
 };
 
@@ -114,6 +115,7 @@ private:
 
     // constants of the exact update
     Real A_ = 0, B_ = 0, G_ = 0, v0_ = 0, vth_ = 0, vrst_ = 0;
+    Real v_snap_ = 0;                     // distance from rest at which v is set to rest (mV)
     int threads_ = 1;
 
     std::vector<int32_t> spikes_now_;
