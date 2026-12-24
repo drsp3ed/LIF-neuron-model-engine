@@ -8,6 +8,7 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 |---|---|---|---|
 | 1 | 24 Dec 2026 | [Engine stays slow after the blue ball disappears](#1-engine-stays-slow-after-the-blue-ball-disappears) | Fixed in code, still to be checked on the Pi |
 | 2 | 24 Dec 2026 | [Green ball gives no clear turn direction](#2-green-ball-gives-no-clear-turn-direction) | Fixed in simulation, not yet tested on the robot |
+| 3 | 24 Dec 2026 | [The two sides of the brain are not mirror images](#3-the-two-sides-of-the-brain-are-not-mirror-images) | Worked around in simulation, not yet tested on the robot |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -195,6 +196,82 @@ frame on the laptop.
 When a signal is weak, check how it was encoded before blaming the brain or
 turning the input up. Here the information was destroyed by our own averaging,
 and a stronger input only spread the damage to both sides.
+
+---
+
+## 3. The two sides of the brain are not mirror images
+
+**Found:** 24 Dec 2026, in simulations of the whole brain on a laptop, while
+choosing the input neurons. Nothing here has run on the robot yet.
+**Part:** the brain itself (the FlyWire v630 connectome), and therefore the
+layer between the camera and the brain
+**Status:** worked around in simulation by not asking the brain this question.
+Still to be tested on the Pi and on the robot.
+
+### What we saw
+
+The plan for a blue ball straight ahead was to drive the LC10a neurons on both
+sides equally and walk forward when the two output neurons, left and right
+DNa02, came out about equal. They never did. With 30 cells per side at 150 Hz,
+in 100 ms frames:
+
+| Which cells | Left DNa02 | Right DNa02 | Difference |
+|---|---|---|---|
+| The 30 best-connected per side | 142 Hz | 88 Hz | 30 to 80 Hz, left ahead |
+| 30 random per side, four different draws | 50 to 95 Hz | 0 to 5 Hz | 20 to 110 Hz, left ahead |
+
+Our rule turns towards the side that is at least 12 Hz ahead, so the robot
+would have turned left at a ball that was straight in front of it, every time.
+
+The same bias showed up earlier: a blue ball on the right needed a much
+stronger input than one on the left to produce any turn at all, which is why we
+had to pick the right-hand cells by how well they connect rather than at random.
+
+### How it was detected
+
+We drove both sides at the same rate and printed the two output rates for each
+frame, over four frames and several different draws of cells. The left side was
+ahead in every single frame.
+
+### Why it happened
+
+The connectome is a reconstruction of one real fly brain, not a symmetrical
+drawing. The left and right copies of a cell type do not have the same number
+of cells (LC10a has 110 on the left and 117 on the right), nor the same
+connection strengths, and the paths from the left LC10a to the left DNa02 are
+stronger. The model has no mechanism that would even out the two sides, so
+equal input gives unequal output. Real flies balance themselves through
+development and experience; a static wiring diagram does not.
+
+### How we worked around it
+
+We stopped asking the brain this question. The brain is now only asked which
+side to turn towards, which is what it is good at. When the blue ball is inside
+a dead zone of 0.15 around the centre, or when there is no ball in view at all,
+the layer between the camera and the brain drives no neurons, and the robot
+simply walks forward.
+
+### How we checked it
+
+Positions from just outside the dead zone out to the edge of the frame, on both
+sides, with 30 and 60 cells per side, at 100 ms and 200 ms of brain time per
+frame. Every position gave the correct turn, at 105 to 155 Hz.
+
+### Still open
+
+- The bias itself is still there, and would come back in any future design that
+  compares the two sides with both of them driven at once.
+- One alternative we did not try: calibrating the two sides by driving the left
+  at a lower rate until they balance. That would have to be redone for every
+  change to the cell list, so we chose the simpler route.
+- None of this has run on the Pi or the robot.
+
+### Lesson for the report
+
+A connectome is one individual's wiring, not a symmetrical diagram, so the same
+input on the left and the right does not give the same output. A design should
+ask the brain to compare two situations it can tell apart, rather than rely on
+the two halves matching.
 
 ---
 
