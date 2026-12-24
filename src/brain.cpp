@@ -35,13 +35,14 @@ static constexpr int64_t NEVER = std::numeric_limits<int64_t>::min() / 4;
 #endif
 template <bool SNAP>
 static void update_kernel(Real* FB_RESTRICT av, Real* FB_RESTRICT ag, const int32_t* FB_RESTRICT aru,
-                          int32_t lo, int32_t hi, int32_t t, Real v0, Real A, Real B, Real G, Real eps) {
+                          int32_t lo, int32_t hi, int32_t t, Real v0, Real A, Real B, Real G,
+                          Real eps, Real veps_rest) {
     int32_t k = lo;
 #if defined(__AVX2__) && !defined(FLYBRAIN_DOUBLE)
     // AVX2, 8 neurons at a time; same operations in the same order as the
     // scalar loop below (no FMA), so results are bit-identical.
     const __m256 vv0 = _mm256_set1_ps(v0), vA = _mm256_set1_ps(A), vB = _mm256_set1_ps(B), vG = _mm256_set1_ps(G);
-    const __m256 veps = _mm256_set1_ps(eps), zero = _mm256_setzero_ps();
+    const __m256 veps = _mm256_set1_ps(eps), vrest = _mm256_set1_ps(veps_rest), zero = _mm256_setzero_ps();
     const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     const __m256i vt = _mm256_set1_epi32(t);
     for (; k + 8 <= hi; k += 8) {
@@ -52,7 +53,7 @@ static void update_kernel(Real* FB_RESTRICT av, Real* FB_RESTRICT ag, const int3
             const __m256 gsmall = _mm256_cmp_ps(_mm256_and_ps(gn, absmask), veps, _CMP_LT_OQ);
             gn = _mm256_blendv_ps(gn, zero, gsmall);
             const __m256 vsmall = _mm256_and_ps(_mm256_cmp_ps(gn, zero, _CMP_EQ_OQ),
-                                                _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(vn, vv0), absmask), veps, _CMP_LT_OQ));
+                                                _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(vn, vv0), absmask), vrest, _CMP_LT_OQ));
             vn = _mm256_blendv_ps(vn, vv0, vsmall);
         }
         // refractory: aru > t
@@ -67,7 +68,7 @@ static void update_kernel(Real* FB_RESTRICT av, Real* FB_RESTRICT ag, const int3
         Real gn = gi * G;
         if (SNAP) {
             gn = std::abs(gn) < eps ? Real(0) : gn;
-            vn = (gn == Real(0) && std::abs(vn - v0) < eps) ? v0 : vn;
+            vn = (gn == Real(0) && std::abs(vn - v0) < veps_rest) ? v0 : vn;
         }
         const bool nr = t >= aru[k];
         av[k] = nr ? vn : vi;
@@ -139,6 +140,15 @@ void Brain::init(int threads) {
     vth_ = static_cast<Real>(p_.v_th);
     vrst_ = static_cast<Real>(p_.v_rst);
     poi_w_ = static_cast<Real>(p_.w_syn * p_.f_poi);
+
+    // Rounding stops the decay of v short of rest: a step moves v by
+    // (1 - A) * distance, and once that is under half the spacing between
+    // neighbouring Real numbers at v_0, v stops changing. That happens at
+    // spacing / 2 / (1 - A): 3.8e-4 mV in float32. Snap from twice that far,
+    // or neurons would never get back to rest (ISSUE_LOG.md, issue 1).
+    const double spacing = static_cast<double>(std::nextafter(std::abs(v0_), std::numeric_limits<Real>::infinity())) -
+                           static_cast<double>(std::abs(v0_));
+    v_snap_ = static_cast<Real>(std::max(p_.snap_eps, spacing / (1.0 - std::exp(-dt / p_.t_mbr))));
 
     // Brian2 rounds the delay to the nearest step.
     delay_steps_ = static_cast<int>(std::llround(p_.t_dly / dt));
@@ -279,8 +289,8 @@ void Brain::run_steps(int64_t steps) {
         {
             int32_t* aru32 = aru_.data();
             auto run = [&](int32_t lo, int32_t hi) {
-                if (snap) update_kernel<true>(av, ag, aru32, lo, hi, t32, v0, A, B, G, eps);
-                else update_kernel<false>(av, ag, aru32, lo, hi, t32, v0, A, B, G, eps);
+                if (snap) update_kernel<true>(av, ag, aru32, lo, hi, t32, v0, A, B, G, eps, v_snap_);
+                else update_kernel<false>(av, ag, aru32, lo, hi, t32, v0, A, B, G, eps, v_snap_);
             };
             if (threads_ > 1 && na >= 8192) {
                 const int nt = threads_;

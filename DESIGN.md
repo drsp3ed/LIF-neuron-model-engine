@@ -66,11 +66,13 @@ and after every speed change check that nothing changed**.
 | `tests/brian_ref.py` | The referee. Builds a network from plain arrays in **real Brian2**, using Shiu's equations, reset string, refractory rule, synapses and `PoissonInput` copied from `model.py`, and returns every spike as (neuron, step). `to_csr()` turns the same arrays into the engine's format, so both simulators run the identical network. It uses Brian2's `numpy` code generation, so the small tests don't need Cython compilation. |
 | `tests/test_exact.py` | Spike-exact test. No random input; some neurons simply start above threshold. Runs 8 networks in Brian2 and in the engine and requires every spike to land on the same step. (1) A 7-neuron chain built to hit the tricky rules: input arriving during the refractory period, a mix of excitatory and inhibitory input, and a silenced neuron. (2) A copy of it with neuron 5 silenced. (3) Six random 1,000-neuron networks of 3 strengths (from "dies out" to 37,000+ spikes in 300 ms). Each is checked three ways: float64 exact (`snap_eps=0`), float64 with snapping, and float32 (information only, see 5.5). |
 | `tests/test_poisson.py` | With Poisson input the spikes are random, so here firing *rates* are compared. A random 1,000-neuron network, 20 neurons driven at 150 Hz, 10 trials of 1 s in each simulator. It passes when the Pearson correlation of per-neuron rates is at least 0.95 (we get 0.9996) and also reports the top-20 overlap. |
+| `tests/test_rest.py` | Checks that neurons get back to rest and leave the active set after their input stops ([ISSUE_LOG.md](ISSUE_LOG.md), issue 1). Doesn't need Brian2, so it also runs on the Pi. |
 | `tests/sugar_test.py` | The full-brain experiment from Shiu's `example.ipynb`: the 21 sugar gustatory neurons at 150 Hz for 1 s. Prints the load time, the wall time per simulated second, the top 20 responders, the MN9 rate, and saves the rates to `data/`. Usage: `sugar_test.py [trials] [threads]`. |
 | `build.bat` | Windows build. Loads the Visual Studio 2022 compiler environment (`vcvars64.bat`), puts VS's own CMake and Ninja on the PATH, builds, and copies the `.pyd` modules into `python\`. `build.bat noavx2` builds the portable version into `python_noavx2\`. |
 | `CMakeLists.txt` | Builds two Python modules from the same source: `flybrain` (float32) and `flybrain64` (float64, macro `FLYBRAIN_DOUBLE`). Finds pybind11 through the conda Python. Turns on AVX2 only on x86-64 (option `FLYBRAIN_AVX2`). Uses `-mcpu=cortex-a76` on ARM. Turns off fused multiply-add on both compilers, so the PC and the Pi do the same arithmetic. |
 | `README.md` | How to build, use and test the engine, plus the measured numbers. |
 | `DESIGN.md` | This file. |
+| `ISSUE_LOG.md` | Every error or issue found since: what we saw, the cause, the fix, and how it was checked. |
 | `env_before.txt`, `env_after.txt` | The `conda list` of the `brian2` env before and after installing pybind11. They prove that pybind11 3.1.0 was the only change. |
 | `.gitignore` | Keeps build output, the compiled modules and the 114 MB network file out of git. They can all be rebuilt. |
 | `python/` | Where the compiled `flybrain*.pyd` modules land, so tests can import them. |
@@ -376,8 +378,10 @@ we.
 
 ### `snap_eps`
 
-1e-5 mV by default in the float32 module, and 0 (off) in the exact tests. See
-sections 5.4 and 5.5.
+1e-5 mV by default, and 0 (off) in the exact tests. It is the limit for `g`, and
+the smallest limit for `v`. The limit actually used for `v` is `v_snap_`, which
+`init()` raises to about 7.6e-4 mV in the float32 module. See sections 5.4 and
+5.5.
 
 ### `prof_`
 
@@ -488,20 +492,30 @@ thousand steps it becomes so small (below about 1e-38) that the CPU switches to
 The fix has two parts:
 
 1. **Snapping.** If `|g| < snap_eps`, set `g = 0`. If `g == 0` and `v` is
-   within `snap_eps` of rest, set `v = v_0` exactly. That neuron is then exactly
-   at rest and leaves the active set. 1e-5 mV is about 1/700,000 of the 7 mV
-   between rest and threshold, far too small to change a spike.
+   within `v_snap_` of rest, set `v = v_0` exactly. That neuron is then exactly
+   at rest and leaves the active set. The limits are tiny next to the 7 mV
+   between rest and threshold: 1e-5 mV for `g`, and 7.6e-4 mV (about 1/9,000)
+   for `v` in float32.
 2. **Flush-to-zero.** The CPU's FTZ/DAZ mode is switched on during `run()`
    (`_mm_setcsr`) and restored afterwards, as a safety net.
 
 Both are off when `snap_eps = 0`, so the exact tests keep full IEEE behaviour.
 
-A second bug was hidden in the first version of this fix: I had picked
-`snap_eps = 1e-6`. But float32 numbers near 52 are spaced about 3.8e-6 apart. A
-`v` one step above rest can never get closer than 3.8e-6 (rounding keeps it
-there forever), so it never snapped, its `g` kept decaying into denormals, and
-the slowdown continued. Raising `snap_eps` to 1e-5 (above that spacing) fixed
-it, and run times became steady.
+Choosing the limit for `v` took three attempts. The first, 1e-6, was below the
+3.8e-6 spacing of float32 numbers near 52, and the slowdown continued. With 1e-5
+run times became steady, so the limit looked right, but neurons still did not
+get back to rest. Each step moves `v` by only `1 - A` = 0.5% of its distance to
+rest, and when that is less than half the spacing, rounding gives the old `v`
+back. So `v` stops at
+
+```
+spacing / 2 / (1 - A) = 3.8e-6 / 2 / 0.005 = 3.8e-4 mV
+```
+
+from rest, and every neuron that was active once stayed in the active set
+forever. `init()` now computes this distance and uses twice that as `v_snap_`
+(or `snap_eps`, if that is larger). [ISSUE_LOG.md](ISSUE_LOG.md), issue 1, tells
+how it was found.
 
 ### 5.5 float32 does not match Brian2 spike for spike
 
@@ -678,7 +692,8 @@ threshold crossings analytically). Neither is needed for the current goal.
   matched the expected MN9 rate (83.8 Hz against about 84 Hz), and the logic is
   proven spike-exact on smaller networks.
 - **Snapping** (section 5.4) is the one deliberate difference from Brian2 in the
-  float32 build. It changes values by less than 1e-5 mV.
+  float32 build. It changes `g` by less than 1e-5 mV and `v` by less than
+  7.6e-4 mV.
 - **Learning is not implemented.** Following the decision "innate first,
   learning as a bonus", the engine has no dopamine or plasticity yet. It would
   be added later as extra functions (for example `apply_dopamine`,
