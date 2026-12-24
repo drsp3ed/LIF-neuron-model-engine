@@ -7,6 +7,7 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 | # | Found | Issue | Status |
 |---|---|---|---|
 | 1 | 24 Dec 2026 | [Engine stays slow after the blue ball disappears](#1-engine-stays-slow-after-the-blue-ball-disappears) | Fixed in code, still to be checked on the Pi |
+| 2 | 24 Dec 2026 | [Green ball gives no clear turn direction](#2-green-ball-gives-no-clear-turn-direction) | Fixed in simulation, not yet tested on the robot |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -109,6 +110,91 @@ engine and passes on the new one, so this bug cannot come back unnoticed.
 
 A limit for "close enough to zero" has to be compared with where the calculation
 actually stops, not only with the precision of the number format.
+
+---
+
+## 2. Green ball gives no clear turn direction
+
+**Found:** 24 Dec 2026, in simulations of the whole brain on a laptop, while
+testing the candidate input neurons. Nothing here has run on the robot yet.
+**Part:** the encoder, the layer between the camera and the brain
+(`neural_encoder.py`), not the brain engine
+**Status:** fixed in simulation. Still to be tested on the Pi and on the robot.
+
+### What we saw
+
+The plan is that the camera tells the brain where each ball is, the brain
+decides, and we read the decision from two output neurons, left and right
+DNa02. We turn towards whichever side fires more, by at least 12 Hz.
+
+Blue (input neurons LC10a) worked. Green (input neurons LC16) did not:
+
+| Where the green ball is | Difference between the two sides |
+|---|---|
+| Far left or far right (x near 1) | 15 to 30 Hz, correct side |
+| Anywhere nearer the centre (x up to 0.5) | 0 to 10 Hz, below the threshold, sometimes the wrong side |
+
+In 30 random test scenes, about one green scene in five gave "stop" instead of
+a turn. Below 100 Hz of input, green produced nothing at all.
+
+### How it was detected
+
+1. We built a decision rule from the measurements (turn towards the side whose
+   DNa02 is at least 12 Hz higher) and ran 30 random scenes in a row, keeping
+   the brain's activity running between frames, as it would on the robot.
+2. Every failure was a green scene. Blue and obstacles never failed.
+3. We printed the two DNa02 rates for a sweep of ball positions, which showed
+   the difference collapsing as the ball moved towards the centre.
+
+### Why it happened
+
+The encoder splits each ball across three channels by its position: left,
+centre and right. A ball at x = -0.3 gives left 0.3 and centre 0.7. We were
+adding the centre channel into both sides, so a ball slightly off-centre drove
+the left and right LC16 neurons almost equally. The brain then had almost no
+difference to work with, and the output difference came out near zero. The
+direction was lost in our own encoding, before the brain ever saw it.
+
+Two things we tried that did not work:
+
+- **A stronger green input (250 Hz, 400 Hz).** This made it worse. Both sides
+  of the brain fired, and at 400 Hz a green ball on the left even produced a
+  turn towards it. More input does not mean a clearer signal.
+- **Feeding only the left and right channels and dropping the centre.** The
+  difference stayed under the threshold for any ball nearer than x = 0.8.
+
+### How we fixed it
+
+The encoder picks a side instead of sharing the ball between both. If green is
+outside a dead zone of 0.15 around the centre, only that side's LC16 neurons
+are driven, at the full 150 Hz. Inside the dead zone both sides are driven,
+which the robot reads as "green straight ahead" and answers with a random turn,
+so that it cannot get stuck turning the same way for ever.
+
+### How we checked it
+
+Positions from x = 0.16 (just outside the dead zone) out to x = 1, on both
+sides, with 30 and 60 LC16 cells per side, at 100 ms and 200 ms of brain time
+per camera frame. Every position gave a turn away from green, with a difference
+of 15 to 50 Hz, well clear of the 12 Hz threshold. The cost was 9 to 63 ms per
+frame on the laptop.
+
+### Still open
+
+- 20 cells per side is not enough: green on the left falls below the threshold.
+  30 is enough.
+- A green ball dead ahead makes the brain turn left every time, not an even
+  tie, so the random side has to be chosen by our own code.
+- With an obstacle in view as well, the obstacle takes over the turn signal and
+  green's side is lost. That only works because the obstacle alarm neuron
+  (DNp04) overrides the comparison. Obstacles are parked for now.
+- None of this has run on the Pi or the robot.
+
+### Lesson for the report
+
+When a signal is weak, check how it was encoded before blaming the brain or
+turning the input up. Here the information was destroyed by our own averaging,
+and a stronger input only spread the damage to both sides.
 
 ---
 
