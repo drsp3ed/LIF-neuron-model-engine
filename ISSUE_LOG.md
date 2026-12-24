@@ -11,6 +11,7 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 | 3 | 24 Dec 2026 | [The two sides of the brain are not mirror images](#3-the-two-sides-of-the-brain-are-not-mirror-images) | Worked around in simulation, not yet tested on the robot |
 | 4 | 24 Dec 2026 | [Smell inputs set the whole brain alight](#4-smell-inputs-set-the-whole-brain-alight) | Avoided by using vision inputs instead |
 | 5 | 24 Dec 2026 | [The brain is too slow per camera frame on the Pi](#5-the-brain-is-too-slow-per-camera-frame-on-the-pi) | Open |
+| 6 | 24 Dec 2026 | [P9 does not fire for a ball to one side](#6-p9-does-not-fire-for-a-ball-to-one-side) | Worked around by deciding "walk forward" outside the brain |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -410,18 +411,118 @@ Two causes, one certain and one likely.
 - Dropping the LC9 forward input, which was the single most expensive scene, and
   deciding "walk forward" in the layer before the brain instead.
 
+### After the rebuild (same day)
+
+The Pi was rebuilt with the issue 1 fix, `tests/test_rest.py` passes there, and
+the same sequence was measured again:
+
+| Setting | Worst frame before the fix | After |
+|---|---|---|
+| A: blue 10 cells, green 60, 100 ms frames | 333 ms | 243 ms |
+| B: blue 10 cells, green 74, 100 ms frames | 354 ms | 274 ms |
+| C: blue 10 cells, green 40, 100 ms frames | 307 ms | 165 ms |
+| D: blue 10 cells, green 60, 50 ms frames | 163 ms | 101 ms |
+
+So the fix helped by roughly a quarter, but A and B are still over the 200 ms
+budget, and the "nothing seen" frames still cost 45 to 274 ms instead of the
+0 to 1 ms we predicted.
+
+We then measured what happens after a ball leaves, frame by frame, on the
+laptop:
+
+| Frames after the ball leaves | Neurons still active | Time for that frame |
+|---|---|---|
+| 1st | about 10,000 | 13 to 17 ms, nearly a full frame |
+| 2nd | about 130 | 3 to 4 ms |
+| 3rd onwards | 0 | 0 ms |
+
+So the prediction was wrong in a way the fix cannot help: a neuron that was
+driven does not return to rest within one frame. It takes about 150 to 200 ms
+for the brain to go quiet, whatever the frame length, because that is how long
+the voltages take to decay. The first "nothing seen" frame after a ball is
+therefore expensive by nature, and only the frames after it are free.
+
 ### Still open
 
-- The result after the rebuild is not known yet.
-- If it is still over budget, the options are fewer camera frames per second,
-  hand-written NEON code for the Pi's processor (the engine already has
-  hand-written AVX2 for x86), or driving even less of the brain.
+- A and B are over budget. The engine thread is looking at hand-written NEON
+  code for the Pi's processor (the engine already has hand-written AVX2 for
+  x86), which is the main remaining lever.
+- Setting D, 50 ms of brain time per frame, is inside the budget at 101 ms and
+  steers correctly once the decoder stops averaging across a change of scene
+  (see entry 7 if that is written up separately). That is the fallback if NEON
+  does not arrive in time.
 
 ### Lesson for the report
 
 Measure on the machine that will run it. The laptop figures were three times too
 optimistic, and the one scene we were least attached to, walking forward, was
 the most expensive of all.
+
+---
+
+## 6. P9 does not fire for a ball to one side
+
+**Found:** 24 Dec 2026, in the Pi timing run and in simulations on the laptop.
+**Part:** the choice of output neurons, and the layer between the brain and the
+motors
+**Status:** worked around. "Walk forward" is now decided outside the brain.
+
+### What we saw
+
+The plan had three readings from the brain: turn left, turn right, and walk
+forward. Forward was to come from P9, a neuron known to drive forward walking
+in real flies, fed by the visual input LC9.
+
+With a ball to one side, driving LC10a, P9 stayed at 0 Hz on the Pi and 0 to
+8 Hz in simulation, which is below any usable threshold. P9 only fired properly
+when LC9 was driven directly, and that was the single most expensive scene we
+measured: 402 ms for one frame on the Pi, twice the budget.
+
+LC9 was also strange in a way we have not explained. Picking its 30 or 60
+best-connected cells gave no P9 response at all, while 60 cells picked at
+random gave 60 to 65 Hz, and all of them together gave 95 Hz. For every other
+input, picking the best-connected cells helped.
+
+### How it was detected
+
+The timing script prints P9 next to the other outputs for every scene, so the
+zeros were visible in the same run that measured the cost.
+
+### Why it happened
+
+In the fly, P9 is driven by LC9, and LC9 responds to a small object in a
+particular part of the visual field. Our blue-ball input, LC10a, is a different
+cell type, and the connections from LC10a to P9 are not strong enough in this
+connectome to make it fire. We were asking the brain for a signal that this
+pathway does not carry.
+
+### How we worked around it
+
+We dropped LC9 and stopped reading P9. The brain is now asked one question
+only: which side to turn towards. The layer between the brain and the motors
+decides the rest, which it can do from what the camera already told it:
+
+- blue off to one side: walk forward while turning towards it,
+- blue in the middle, or no ball at all: walk straight ahead,
+- green: turn on the spot.
+
+That also removed the most expensive scene from the system.
+
+### Still open
+
+- Why the best-connected LC9 cells give nothing while random ones work is not
+  understood. It may be that the strongest paths from those cells pass through
+  an inhibitory neuron, which our simple ranking does not account for.
+- If the brain is ever asked for "forward" again, LC9 plus all its cells is what
+  worked, and it costs about 0.5 s a frame on the Pi.
+
+### Lesson for the report
+
+A neuron being "the forward-walking neuron" does not mean it fires for whatever
+we feed the brain. It fires for the input it is wired to. Where the wiring does
+not carry the signal we want, the honest choice is to decide that part outside
+the brain and say so, rather than stimulate the output directly and call it a
+decision.
 
 ---
 
