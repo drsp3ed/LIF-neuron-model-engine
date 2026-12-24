@@ -9,6 +9,8 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 | 1 | 24 Dec 2026 | [Engine stays slow after the blue ball disappears](#1-engine-stays-slow-after-the-blue-ball-disappears) | Fixed in code, still to be checked on the Pi |
 | 2 | 24 Dec 2026 | [Green ball gives no clear turn direction](#2-green-ball-gives-no-clear-turn-direction) | Fixed in simulation, not yet tested on the robot |
 | 3 | 24 Dec 2026 | [The two sides of the brain are not mirror images](#3-the-two-sides-of-the-brain-are-not-mirror-images) | Worked around in simulation, not yet tested on the robot |
+| 4 | 24 Dec 2026 | [Smell inputs set the whole brain alight](#4-smell-inputs-set-the-whole-brain-alight) | Avoided by using vision inputs instead |
+| 5 | 24 Dec 2026 | [The brain is too slow per camera frame on the Pi](#5-the-brain-is-too-slow-per-camera-frame-on-the-pi) | Open |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -272,6 +274,154 @@ A connectome is one individual's wiring, not a symmetrical diagram, so the same
 input on the left and the right does not give the same output. A design should
 ask the brain to compare two situations it can tell apart, rather than rely on
 the two halves matching.
+
+---
+
+## 4. Smell inputs set the whole brain alight
+
+**Found:** 24 Dec 2026, in simulations of the whole brain on a laptop, on the
+first test of the candidate input neurons.
+**Part:** the model itself (the FlyWire v630 connectome with Shiu et al.'s
+parameters), not our code
+**Status:** avoided. We use vision inputs instead. The behaviour of the smell
+pathway is unchanged and is a property of the model.
+
+### What we saw
+
+The first plan was to use smell neurons, because they already carry a meaning
+for the fly: DM1 responds to food smells (attractive, our blue ball), and DA2
+to geosmin, a sign of mould (aversive, our green ball). V, the carbon dioxide
+pathway, was the other candidate for green.
+
+Driven at 150 Hz, all three did the same thing. About 8,000 neurons fired, the
+brain produced 280,000 to 460,000 spikes a second, and the activity kept going
+after the input was switched off. The output neurons we care about looked
+almost identical for blue and for green, and the left DNa02 always won
+whichever side was stimulated, so no direction could be read out.
+
+Below the level that starts the burst, the same output neurons were silent.
+There was no middle setting that gave a usable signal.
+
+### How it was detected
+
+1. We stimulated DM1, DA2 and V in turn, left side, right side and both, and
+   compared the output neurons. The patterns were nearly the same, which was
+   the opposite of what we needed: blue and green have to be distinguishable.
+2. We lowered the input rate step by step and recorded when the burst started
+   and what the outputs did below it.
+3. We suspected our own engine first, so we ran the same stimulation in Brian2,
+   the original published code, on the same connectome. It gave the same burst,
+   so the engine was not at fault.
+
+### Why it happened
+
+The model marks 150 local neurons of the antennal lobe, the brain's smell area,
+as net excitatory. The antennal lobe is densely connected, so those neurons
+excite each other and the activity feeds itself: once it starts, it no longer
+needs the input. Silencing those 150 neurons, or making them inhibitory, stops
+the burst. In the real fly most of these local neurons are inhibitory, and the
+real antennal lobe has gain control; the model does not reproduce that.
+
+With the burst removed, DM1 and V still produced nearly the same output, and
+DA2 reached none of our four candidate output neurons at all. So the smell
+pathway was unusable for us even without the burst.
+
+### How we avoided it
+
+We switched to vision inputs, which is also closer to what the robot has: a
+camera, not a nose. LC10a for the blue ball and LC16 for the green one. Neither
+causes a burst, both give a clear left/right difference, and they are easy to
+tell apart in the outputs.
+
+### Still open
+
+- We did not change the model. Anyone stimulating the smell pathway in this
+  connectome will see the same burst.
+- Whether a corrected antennal lobe (inhibitory local neurons) would make the
+  smell pathway usable is an open question. We did not pursue it, since vision
+  fits the robot better.
+
+### Lesson for the report
+
+A published whole-brain model can reproduce one experiment faithfully and still
+behave unreasonably somewhere else. Before trusting a pathway, check that a
+stronger input gives a stronger response and that the activity stops when the
+input stops. We also learned to reproduce a surprise in the original code
+before blaming our own.
+
+---
+
+## 5. The brain is too slow per camera frame on the Pi
+
+**Found:** 24 Dec 2026, timing the chosen inputs on the Raspberry Pi with
+`tools/pi_timing.py` and `tools/pi_tune.py`, engine only, no ROS and no motors.
+**Part:** the C++ brain engine on the Pi, and how much of the brain we drive
+**Status:** open.
+
+### What we saw
+
+A camera frame gives the brain 200 ms. With 30 cells per side at 150 Hz and
+100 ms of brain time per frame, the Pi took:
+
+| Scene | Time for one frame |
+|---|---|
+| Nothing seen (first frame after a reset) | 0 ms |
+| Blue to one side | 257 to 265 ms |
+| Blue in the centre (the LC9 input, since dropped) | 402 ms |
+| Green to one side | 70 ms |
+| Obstacle in the centre | 303 ms |
+
+The second script, which plays a sequence of scenes without resetting the brain
+in between, was worse, and the times climbed as the run went on: from 50 ms at
+the start to 333 ms by the end, with "nothing seen" costing 119 to 354 ms in
+the middle of a run.
+
+The Pi is about 3.3 times slower than the laptop we develop on, which is in line
+with the earlier sugar measurements.
+
+### How it was detected
+
+We wrote a standalone timing script, with the neuron IDs inside it, so that the
+cost per frame could be measured on the Pi without ROS or the motors, and ran
+it for the settings we were choosing between.
+
+### Why it happened, as far as we know
+
+Two causes, one certain and one likely.
+
+1. **We were driving far more of the brain than necessary.** In simulation, the
+   blue signal survives with 10 cells per side at 100 Hz instead of 30 at 150,
+   and still leaves a margin of 70 to 130 Hz where 12 is enough. The cost
+   follows the number of neurons that are active, so this is the main handle we
+   have.
+2. **Issue 1, the stuck neurons, is probably still in play.** The Pi had not
+   been rebuilt with that fix when these numbers were measured. The climbing
+   times, and the expensive "nothing seen" rows in the middle of a run, are what
+   that bug looks like. Note that the 0 ms idle row in the first script does not
+   contradict this: it was the first scene after a reset, so nothing had been
+   left active yet. We read that row as proof the fix was present, and we were
+   wrong.
+
+### What we are doing about it
+
+- Rebuilding the Pi engine with the issue 1 fix and measuring again.
+- Using the smallest input that still steers: 10 ranked cells per side for blue.
+- Green needs more, 60 to 74 cells, and is the expensive half now.
+- Dropping the LC9 forward input, which was the single most expensive scene, and
+  deciding "walk forward" in the layer before the brain instead.
+
+### Still open
+
+- The result after the rebuild is not known yet.
+- If it is still over budget, the options are fewer camera frames per second,
+  hand-written NEON code for the Pi's processor (the engine already has
+  hand-written AVX2 for x86), or driving even less of the brain.
+
+### Lesson for the report
+
+Measure on the machine that will run it. The laptop figures were three times too
+optimistic, and the one scene we were least attached to, walking forward, was
+the most expensive of all.
 
 ---
 
