@@ -665,7 +665,19 @@ Each spike reaches about 115 targets scattered over the whole brain, so the CPU
 often waits for memory. The targets are known in advance, so the engine now asks
 for the memory of the target 16 places ahead (`FB_PREFETCH`). It is only a hint
 to the CPU and never changes a result. On the cloud x86 machine it cut the
-delivery time by about a quarter to a third.
+delivery time by about a quarter to a third, on the Pi by 15%.
+
+### Measured on the Pi 5 (ball scenes, setting A, engine only)
+
+| Time over all 13 frames (1.3 s of brain time) | Plain loops | NEON + prefetching |
+|---|---|---|
+| Update | 835 ms | 284 ms |
+| Threshold and rest scan | 381 ms | 132 ms |
+| Spike delivery | 188 ms | 159 ms |
+| Total | 1,410 ms | 580 ms |
+| Worst frame (100 ms of brain time) | 249 ms | 101 ms |
+
+Spikes and final state are identical.
 
 ### Where the time goes now (per simulated second)
 
@@ -713,10 +725,9 @@ threshold crossings analytically). It is not needed for the current goal.
 
 ## 8. Known limits and next steps
 
-- **The NEON loops are not timed on the Pi yet.** Before them, the Pi 5 needed
-  about 0.76 s per simulated second in the sugar experiment. The new loops give
-  the same results as x86 on an emulated ARM processor, but an emulator says
-  nothing about speed. `tools/engine_bench.py` measures it.
+- **The Pi has not been timed with the robot software running since the NEON
+  loops were added.** The engine alone needs up to 101 ms for 100 ms of brain
+  time in the ball scenes (section 6).
 - **The full-brain Brian2 comparison is pending.** Full brain against Brian2
   over 30 trials (Pearson r ≥ 0.99, same top 20, MN9) is waiting for Amil's
   decision. It takes 30 to 60 minutes of PC time. So far the full brain has

@@ -6,11 +6,11 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 
 | # | Found | Issue | Status |
 |---|---|---|---|
-| 1 | 24 Dec 2026 | [Engine stays slow after the blue ball disappears](#1-engine-stays-slow-after-the-blue-ball-disappears) | Fixed in code, still to be checked on the Pi |
+| 1 | 24 Dec 2026 | [Engine stays slow after the blue ball disappears](#1-engine-stays-slow-after-the-blue-ball-disappears) | Fixed, test passes on the Pi, live blue-ball test still to be repeated |
 | 2 | 24 Dec 2026 | [Green ball gives no clear turn direction](#2-green-ball-gives-no-clear-turn-direction) | Fixed in simulation, not yet tested on the robot |
 | 3 | 24 Dec 2026 | [The two sides of the brain are not mirror images](#3-the-two-sides-of-the-brain-are-not-mirror-images) | Worked around in simulation, not yet tested on the robot |
 | 4 | 24 Dec 2026 | [Smell inputs set the whole brain alight](#4-smell-inputs-set-the-whole-brain-alight) | Avoided by using vision inputs instead |
-| 5 | 24 Dec 2026 | [The brain is too slow per camera frame on the Pi](#5-the-brain-is-too-slow-per-camera-frame-on-the-pi) | Open |
+| 5 | 24 Dec 2026 | [The brain is too slow per camera frame on the Pi](#5-the-brain-is-too-slow-per-camera-frame-on-the-pi) | Fixed for setting A, still to be checked with the camera and ROS running |
 | 6 | 24 Dec 2026 | [P9 does not fire for a ball to one side](#6-p9-does-not-fire-for-a-ball-to-one-side) | Worked around by deciding "walk forward" outside the brain |
 
 Problems solved while the engine was first being built are in
@@ -22,8 +22,8 @@ Problems solved while the engine was first being built are in
 
 **Found:** 24 Dec 2026, in a log recorded on the Pi on 17 Dec 2026
 **Part:** C++ brain engine (`src/brain.cpp`), float32 build
-**Status:** fixed in code and tested on small networks. Still to be checked on
-the Pi with the full brain.
+**Status:** fixed. The test passes on the Pi too. The live blue-ball test still has
+to be repeated.
 
 ### What we saw
 
@@ -105,8 +105,10 @@ engine and passes on the new one, so this bug cannot come back unnoticed.
 ### Still open
 
 - Repeat the N04 test on the Pi with the full brain. We expect the 137 ms to
-  drop to about 1 ms, but the link between this bug and all of the 137 ms is a
-  conclusion from the small networks, not yet a measurement.
+  drop to about 1 ms, but only one or two frames after blue disappears, because
+  active neurons need 150 to 200 ms to get back to rest (issue 5). The link
+  between this bug and all of the 137 ms is a conclusion from the small networks,
+  not yet a measurement.
 - This does not solve the 164 ms while blue is visible. Those neurons really are
   busy.
 
@@ -357,7 +359,8 @@ before blaming our own.
 **Found:** 24 Dec 2026, timing the chosen inputs on the Raspberry Pi with
 `tools/pi_timing.py` and `tools/pi_tune.py`, engine only, no ROS and no motors.
 **Part:** the C++ brain engine on the Pi, and how much of the brain we drive
-**Status:** open.
+**Status:** fixed for setting A, engine alone. Still to be checked with the camera
+and ROS running.
 
 ### What we saw
 
@@ -448,17 +451,31 @@ The engine was never using the Pi's vector instructions (NEON) at all. DESIGN.md
 said the two main loops would be vectorised on ARM, and the compiler did not do
 it. Those two loops are about 90% of the compute time in the scenes we measured.
 Hand-written NEON versions are in PR 3, together with `tools/engine_bench.py`.
-They give bit-identical results on an emulated ARM processor, but the speed-up
-on the Pi has not been measured yet, so these numbers may all improve.
+
+### After the NEON version (same day)
+
+`tools/engine_bench.py` ran the same scenes on the Pi with setting A (blue 10
+cells, green 60, 100 ms frames), old build against new, engine only:
+
+| Time over all 13 frames | Before NEON | With NEON | Faster by |
+|---|---|---|---|
+| Updating active neurons | 835 ms | 284 ms | 2.9x |
+| Checking for spikes and rest | 381 ms | 132 ms | 2.9x |
+| Delivering spikes | 188 ms | 159 ms | 1.2x |
+| Total | 1,410 ms | 580 ms | 2.4x |
+| **Worst frame** | **249 ms** | **101 ms** | 2.5x |
+
+Both builds gave exactly the same spikes and the same final voltages. Setting A
+is now well inside the 200 ms budget. In total, the two engine fixes brought its
+worst frame from 333 ms to 101 ms.
 
 ### Still open
 
-- A and B are over budget on the engine as measured. PR 3 may change that; it
-  needs to be run on the Pi before we know.
-- Setting D, 50 ms of brain time per frame, is inside the budget at 101 ms and
-  steers correctly once the decoder stops averaging across a change of scene
-  (see entry 7 if that is written up separately). That is the fallback if NEON
-  does not arrive in time.
+- Measure again with the camera and ROS running, because they share the
+  processor with the brain.
+- Settings B, C and D have not been measured with the NEON version.
+- Spike delivery is now 27% of the time, up from 13%. If we need more speed, it
+  matters more than before.
 
 ### Lesson for the report
 

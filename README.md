@@ -111,6 +111,12 @@ python tests\sugar_test.py 5 1  :: full brain, sugar at 150 Hz: 5 trials, 1 thre
 
 Set `FLYBRAIN_DIR` to `python_noavx2` to test the portable build.
 
+## Measured on the Raspberry Pi 5
+
+Ball scenes of `tools/engine_bench.py`, engine only, 1 thread: 0.45 s per
+simulated second on average (1.08 s without the NEON loops and prefetching). The
+worst 100 ms frame takes 101 ms (249 ms without).
+
 ## Measured (PC: i5-8400, 6 cores, 7.9 GB, Windows 11, Brian2 2.5.1)
 
 | Check | Result |
