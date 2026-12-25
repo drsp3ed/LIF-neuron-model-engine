@@ -14,6 +14,7 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 | 6 | 24 Dec 2026 | [P9 does not fire for a ball to one side](#6-p9-does-not-fire-for-a-ball-to-one-side) | Worked around by deciding "walk forward" outside the brain |
 | 7 | 25 Dec 2026 | [The robot stands still forever when half a green ball is at the edge](#7-the-robot-stands-still-forever-when-half-a-green-ball-is-at-the-edge) | Fixed, works on the Pi with fake motors |
 | 8 | 25 Dec 2026 | [One glimpse of the blue ball ends the waiting too early](#8-one-glimpse-of-the-blue-ball-ends-the-waiting-too-early) | Fixed, covered by a test |
+| 9 | 25 Dec 2026 | [The robot ignores a green ball on its right](#9-the-robot-ignores-a-green-ball-on-its-right) | Explained: the ball was outside the camera's view |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -670,6 +671,60 @@ at once, as before.
 A simulation only contains the problems we thought of. Ours had a perfect
 camera, so it could not find a fault that needs an imperfect one. A short run
 with the real camera, before the real motors, found it safely.
+
+---
+
+## 9. The robot ignores a green ball on its right
+
+**Found:** 25 December 2026, in the first runs on the real robot with balls
+**Part:** the camera's field of view. Not the code and not the brain.
+**Status:** explained, no code change needed
+
+### What we saw
+
+We did four short live runs, one ball in each. Blue on the left, blue on the
+right and green on the left all gave the correct turn. With green on the right
+the robot did not turn at all and walked straight on.
+
+### How it was detected
+
+We watched the robot, then read the brain log. For the whole green-right run it
+had only one line: scene "nothing", walk straight. So the brain was never asked,
+and the problem had to be before it. Something green that is not round would have
+been logged as "green_unsure", so the camera code had found no green at all.
+
+The camera preview in the browser then showed that the ball had been outside the
+picture.
+
+### Why it happened
+
+The camera only sees what is in front of the robot. A ball placed too far to the
+side is not in the picture, and then walking straight is the correct behaviour.
+
+### How we fixed it
+
+Only by placing the ball inside the picture, and checking that in the preview
+before a run.
+
+### How we checked it
+
+With the ball in view, all four directions work on the real robot: blue left,
+blue right, green left and green right.
+
+We also looked at how far away a ball is recognised on the lab floor: about 1 m,
+and up to 1.2 m against a contrasting background. The lamps are about 3 m above
+the floor, so the lower half of a ball is poorly lit, which limits the distance.
+
+### Still open
+
+- A ball outside the picture is ignored, and the robot does not look around for
+  one. That is a limit of the design, to be mentioned in the report.
+
+### Lesson for the report
+
+When the robot does nothing, first find out which part did nothing. The log has
+one line for what the camera saw, what the brain answered and what the robot
+did, so one look was enough to rule out the brain.
 
 ---
 
