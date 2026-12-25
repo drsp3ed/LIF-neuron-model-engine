@@ -12,7 +12,8 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 | 4 | 24 Dec 2026 | [Smell inputs set the whole brain alight](#4-smell-inputs-set-the-whole-brain-alight) | Avoided by using vision inputs instead |
 | 5 | 24 Dec 2026 | [The brain is too slow per camera frame on the Pi](#5-the-brain-is-too-slow-per-camera-frame-on-the-pi) | Open |
 | 6 | 24 Dec 2026 | [P9 does not fire for a ball to one side](#6-p9-does-not-fire-for-a-ball-to-one-side) | Worked around by deciding "walk forward" outside the brain |
-| 7 | 25 Dec 2026 | [The robot stands still forever when half a green ball is at the edge](#7-the-robot-stands-still-forever-when-half-a-green-ball-is-at-the-edge) | Fixed in simulation, not yet tested on the robot |
+| 7 | 25 Dec 2026 | [The robot stands still forever when half a green ball is at the edge](#7-the-robot-stands-still-forever-when-half-a-green-ball-is-at-the-edge) | Fixed, works on the Pi with fake motors |
+| 8 | 25 Dec 2026 | [One glimpse of the blue ball ends the waiting too early](#8-one-glimpse-of-the-blue-ball-ends-the-waiting-too-early) | Fixed, covered by a test |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -541,7 +542,7 @@ decision.
 brain, fake motors, pretend robot in a pretend room)
 **Part:** the layer before the brain, `before_brain.py` in the
 [flydog-robot](https://github.com/drsp3ed/flydog-robot) repo. Not the engine.
-**Status:** fixed in simulation, not yet tested on the robot
+**Status:** fixed, works on the Pi with fake motors
 
 ### What we saw
 
@@ -587,10 +588,13 @@ and the robot turns away from it. The number is `UNROUND = 3` in
 - The simulation now runs this situation for 17 s and fails if the robot does
   not reach blue. All 10 situations pass.
 - A new check in `tests/test_logic.py` covers green that never looks round.
+- On the Pi with the real camera, real balls and fake motors, green did not look
+  round at first on two occasions. Both times the robot stopped, and about half
+  a second later it went on and turned away.
 
 ### Still open
 
-- Not tested with the real camera and real balls.
+- Not tested with real motors.
 - Any green object, not only a ball, now makes the robot turn away. Keep other
   green things out of the test area.
 
@@ -600,6 +604,72 @@ and the robot turns away from it. The number is `UNROUND = 3` in
 waits for a better picture must do something to get one. And a test that passes
 only proves what it checks: ours checked that the robot did nothing wrong, not
 that it reached the ball.
+
+---
+
+## 8. One glimpse of the blue ball ends the waiting too early
+
+**Found:** 25 December 2026, in the first run on the Pi with the real camera,
+real balls and fake motors
+**Part:** the layer before the brain, `before_brain.py` in the
+[flydog-robot](https://github.com/drsp3ed/flydog-robot) repo. Not the engine.
+**Status:** fixed, the exact case is now a test; not yet seen again on the Pi
+
+### What we saw
+
+When blue is very close, the robot stops. If blue then vanishes, the robot
+should stand still for 2 s, because the ball is probably still in front of it.
+In the log of the run:
+
+| Time | Camera | Robot |
+|---|---|---|
+| 178.7 s | blue very close | stops |
+| 178.9 s | no blue | stands still, as it should |
+| 179.9 s | blue further away, on the right | starts walking |
+| 180.2 s | no blue | keeps walking |
+
+It started walking about 1.2 s after blue was very close, instead of waiting 2 s.
+With real motors it could have walked into the ball.
+
+### How it was detected
+
+By reading the printed decisions of the run line by line. Every turn was
+correct, so the run looked perfect at first sight. The simulation did not show
+the problem, because its camera never loses a ball that is in view.
+
+### Why it happened
+
+Seeing blue at a normal distance cancelled the waiting, even if it was seen in
+only one picture. Everywhere else in the code a ball must be seen in two
+pictures before it is trusted; this rule was missing here.
+
+### How we fixed it
+
+During the 2 s, blue must be seen in two pictures in a row before the robot
+walks again. If blue never vanished and simply moved away, the robot follows it
+at once, as before.
+
+### How we checked it
+
+- A new test in `tests/test_logic.py` repeats what the Pi saw. It fails on the
+  old code and passes on the new code.
+- A second 90 s run on the Pi with fake motors gave the timing of the whole
+  chain, from picture to command, with the camera and ROS running: 438
+  pictures, typical 49.4 ms, worst 163.3 ms. That is within the 200 ms between
+  two pictures, and well within the 750 ms after which the motor guard stops
+  the robot.
+
+### Still open
+
+- Why the camera loses a very close ball. It may be the light, a hand in front
+  of the ball, or the ball being cut off by the picture.
+- Not tested with real motors.
+
+### Lesson for the report
+
+A simulation only contains the problems we thought of. Ours had a perfect
+camera, so it could not find a fault that needs an imperfect one. A short run
+with the real camera, before the real motors, found it safely.
 
 ---
 
