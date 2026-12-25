@@ -15,7 +15,7 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 | 7 | 25 Dec 2026 | [The robot stands still forever when half a green ball is at the edge](#7-the-robot-stands-still-forever-when-half-a-green-ball-is-at-the-edge) | Fixed, works on the Pi with fake motors |
 | 8 | 25 Dec 2026 | [One glimpse of the blue ball ends the waiting too early](#8-one-glimpse-of-the-blue-ball-ends-the-waiting-too-early) | Fixed, covered by a test |
 | 9 | 25 Dec 2026 | [The robot ignores a green ball on its right](#9-the-robot-ignores-a-green-ball-on-its-right) | Explained: the ball was outside the camera's view |
-| 10 | 25 Dec 2026 | [Saving a photo makes the guard stop the robot](#10-saving-a-photo-makes-the-guard-stop-the-robot) | Fixed in code (flydog-robot PR 8), still to be checked on the robot |
+| 10 | 25 Dec 2026 | [Saving a photo makes the guard stop the robot](#10-saving-a-photo-makes-the-guard-stop-the-robot) | Fixed, checked on the robot |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -733,7 +733,7 @@ did, so one look was enough to rule out the brain.
 
 **Found:** 25 December 2026, first live run with obstacle avoidance, 6 cm/s
 **Part:** `robot_loop.py` in flydog-robot
-**Status:** fixed in code (flydog-robot PR 8), still to be checked on the robot
+**Status:** fixed (flydog-robot PR 8), checked on the robot
 
 ### What we saw
 
@@ -798,10 +798,13 @@ itself and how long the camera sent nothing.
   guard with the same message, the new code keeps walking.
 - A test with a camera that goes silent: the guard still stops the robot.
 - All 17 simulated runs with the real brain pass.
+- On the real robot, the same evening: Amil ran it again with the fix, and the guard
+  stop did not come back.
 
 ### Still open
 
-- Repeat the live run with the ball, the box and a leg.
+- An SD card is only slow now and then, so one good run is not proof for ever. If it
+  comes back, the line "In the last 2 s" shows whether the program or the camera paused.
 
 ### Lesson for the report
 
