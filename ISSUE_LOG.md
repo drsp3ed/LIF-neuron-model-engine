@@ -15,6 +15,7 @@ unexpected, add an entry the same day, even if the cause is still unknown.
 | 7 | 25 Dec 2026 | [The robot stands still forever when half a green ball is at the edge](#7-the-robot-stands-still-forever-when-half-a-green-ball-is-at-the-edge) | Fixed, works on the Pi with fake motors |
 | 8 | 25 Dec 2026 | [One glimpse of the blue ball ends the waiting too early](#8-one-glimpse-of-the-blue-ball-ends-the-waiting-too-early) | Fixed, covered by a test |
 | 9 | 25 Dec 2026 | [The robot ignores a green ball on its right](#9-the-robot-ignores-a-green-ball-on-its-right) | Explained: the ball was outside the camera's view |
+| 10 | 25 Dec 2026 | [Saving a photo makes the guard stop the robot](#10-saving-a-photo-makes-the-guard-stop-the-robot) | Fixed in code (flydog-robot PR 8), still to be checked on the robot |
 
 Problems solved while the engine was first being built are in
 [DESIGN.md, section 5](DESIGN.md#5-problems-i-ran-into-and-how-i-solved-them).
@@ -727,6 +728,86 @@ one line for what the camera saw, what the brain answered and what the robot
 did, so one look was enough to rule out the brain.
 
 ---
+
+## 10. Saving a photo makes the guard stop the robot
+
+**Found:** 25 December 2026, first live run with obstacle avoidance, 6 cm/s
+**Part:** `robot_loop.py` in flydog-robot
+**Status:** fixed in code (flydog-robot PR 8), still to be checked on the robot
+
+### What we saw
+
+The robot followed the blue ball and avoided a box for 33 seconds. Then Amil put
+a leg in front of it. It turned away, and stopped:
+
+    GUARD STOPPED THE ROBOT: COMMAND_TIMEOUT. Start again to continue.
+
+The guard does this when the newest command is based on a picture older than
+0.75 s. It is the safety rule working as intended, but nothing was wrong with the
+robot's surroundings.
+
+### How it was detected
+
+From the two log files of the run. Every picture has a number, so it can be
+followed through both programs:
+
+| Picture | Obstacle | Taken at | Command sent at | Age of the picture |
+|---|---|---|---|---|
+| 163 | none | 33.06 s | 33.11 s | 52 ms |
+| **164** | **new, on the right** | 33.28 s | **33.88 s** | **596 ms** |
+| 165 | none | 33.81 s | 33.90 s | 88 ms |
+| 166 | none | 34.04 s | 34.07 s | 38 ms |
+
+- Picture 164 was taken on time, but was already 565 ms old when it reached the
+  brain. Normal is about 30 ms. The brain itself needed only 31 ms.
+- The last command the guard had was based on picture 163, taken at 33.06 s. Its
+  0.75 s ended at **33.81 s**. The next command came at 33.88 s, 0.07 s too late.
+- Pictures 165 and 166 were fast again, but by then the guard had already stopped
+  the robot. It never starts again by itself. `robot_loop.py` asks the guard only
+  every 0.5 s whether all is well, so it noticed a moment later.
+
+At first sight the program seemed to go silent *after* picture 166. The times show
+that the real gap was before picture 164.
+
+### Why it happened
+
+`robot_loop.py` did everything in one loop: take a picture, look for balls and
+obstacles, send it to the brain, pass on the command, write the log. For every
+*new* obstacle it also saved a photo to the SD card, before sending the picture to
+the brain. While the photo is being saved, everything else waits.
+
+Usually that takes no noticeable time: the photos of the three earlier obstacles
+(pictures 30, 98 and 160) caused no delay. But an SD card is sometimes busy for
+half a second. That happened at picture 164, the fourth new obstacle.
+
+We did not measure the SD card itself. The evidence is that the delay lies between
+taking picture 164 and sending it, and that saving the photo is the only step there
+that uses the disk.
+
+### How we fixed it
+
+Photos, log lines and terminal output are now handled by a second thread. The main
+loop only hands them over and goes on. The guard and its 0.75 s limit did not change.
+
+When the guard stops the robot, the program now also prints how long it was stuck
+itself and how long the camera sent nothing.
+
+### How we checked it
+
+- A test with a pretend disk that needs 1 s per photo: the old code is stopped by the
+  guard with the same message, the new code keeps walking.
+- A test with a camera that goes silent: the guard still stops the robot.
+- All 17 simulated runs with the real brain pass.
+
+### Still open
+
+- Repeat the live run with the ball, the box and a leg.
+
+### Lesson for the report
+
+A step that is fast on average can still be slow once in a while. In a loop with a
+deadline, the worst case counts, not the average. So a loop that controls motors
+should never wait for a disk, a screen or a network.
 
 ## Template for a new entry
 
