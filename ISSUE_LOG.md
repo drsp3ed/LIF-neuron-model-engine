@@ -809,6 +809,8 @@ A step that is fast on average can still be slow once in a while. In a loop with
 deadline, the worst case counts, not the average. So a loop that controls motors
 should never wait for a disk, a screen or a network.
 
+---
+
 ## Template for a new entry
 
 Copy this to the end of the log (above this template) and add a row to the table
